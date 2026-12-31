@@ -57,7 +57,7 @@ class RevocationTestCase(WorldTestCase):
 
     def replace_the_delegate(self):
         delegate = {"email": "nuovo@acme.test", "first_name": "N", "last_name": "N"}
-        admin_services.replace_delegate(self.admin, str(self.company.id), delegate)
+        admin_services.replace_delegate(str(self.company.id), delegate)
 
     def deactivate_the_professor(self):
         admin_services.deactivate(self.admin, str(self.professor.id), self.other_professor.id)

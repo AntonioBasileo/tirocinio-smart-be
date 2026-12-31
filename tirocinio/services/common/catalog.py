@@ -11,7 +11,6 @@ from django.db import transaction
 from django.db.models import QuerySet
 
 from tirocinio.models import (
-    AuditLogEntry,
     Company,
     Internship,
     InternshipHoursSettings,
@@ -21,7 +20,7 @@ from tirocinio.models import (
     User,
 )
 from tirocinio.rules import RuleViolation, clean_skills
-from tirocinio.services.common import audit, lookups
+from tirocinio.services.common import lookups
 
 OFFER_SORT = {"title": "title", "requiredHours": "required_hours", "degreeLevel": "degree_level"}
 
@@ -104,18 +103,6 @@ def _clean(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _record_offer(user: User, action: AuditLogEntry.Action, offer: Offer) -> None:
-    """Only what the administrator does goes into the audit log, not the work of a company."""
-    if user.role == Role.ADMIN:
-        audit.record(
-            user,
-            action,
-            target_id=offer.pk,
-            company_name=offer.company.name,
-            offer_status=offer.status,
-        )
-
-
 @transaction.atomic
 def create_offer(user: User, company_id: UUID | None, data: dict[str, Any]) -> Offer:
     """A company only creates its own offers, whatever `company_id` says."""
@@ -129,9 +116,7 @@ def create_offer(user: User, company_id: UUID | None, data: dict[str, Any]) -> O
         company = companies.get(pk=company_id)
     if company.agreement_status != Company.AgreementStatus.ACTIVE:
         raise RuleViolation("AGREEMENT_INACTIVE")
-    offer = Offer.objects.create(company=company, **_clean(data))
-    _record_offer(user, AuditLogEntry.Action.OFFER_CREATED, offer)
-    return offer
+    return Offer.objects.create(company=company, **_clean(data))
 
 
 @transaction.atomic
@@ -140,15 +125,11 @@ def update_offer(user: User, offer_id: str, data: dict[str, Any]) -> Offer:
     offer = lock_offer(lookups.get(visible_offers(user), offer_id).pk)
     # Checked again now that the company is locked: its delegate may have been replaced.
     lookups.get(visible_offers(user), offer.pk)
-    changed = False
     for name, value in _clean(data).items():
-        changed = changed or getattr(offer, name) != value  # Compared after the lock.
         setattr(offer, name, value)
     offer.save()
     if offer.status == Offer.Status.CLOSED:
         remove_pending(offer=offer)
-    if changed:
-        _record_offer(user, AuditLogEntry.Action.OFFER_UPDATED, offer)
     return offer
 
 

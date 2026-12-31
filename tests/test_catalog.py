@@ -1,5 +1,9 @@
 """Offers, default hours, student profile, proposals and paged lists (contract §1, §5, §6)."""
 
+from unittest import mock
+
+from django.db.models import QuerySet
+
 from tests.support import make_user
 from tests.world import (
     WorldTestCase,
@@ -7,7 +11,14 @@ from tests.world import (
     make_student,
     offer_body,
 )
-from tirocinio.models import Internship, Offer, Proposal, Role, StudentProfile
+from tirocinio.models import (
+    Internship,
+    InternshipHoursSettings,
+    Offer,
+    Proposal,
+    Role,
+    StudentProfile,
+)
 
 
 class OfferTests(WorldTestCase):
@@ -186,6 +197,48 @@ class HourSettingsTests(WorldTestCase):
                 {"bachelor": bad, "master": 1},
                 "bachelor",
             )
+
+    def rows(self):
+        return list(InternshipHoursSettings.objects.values_list("bachelor", "master"))
+
+    def put(self, bachelor, master):
+        body = {"bachelor": bachelor, "master": master}
+        self.assertEqual(self.ok(self.admin, "PUT", self.PATH, body), body)
+
+    def test_the_single_row_is_created_then_updated(self):
+        self.assertEqual(self.rows(), [])
+        self.put(300, 450)
+        self.assertEqual(self.rows(), [(300, 450)])
+        self.put(111, 222)
+        self.put(111, 222)
+        self.assertEqual(self.rows(), [(111, 222)])
+
+    def test_another_change_just_before_the_write(self):
+        """The last one wins, whether the row was there or the other request has just made it."""
+        real = QuerySet.select_for_update
+        for present in (True, False):
+            InternshipHoursSettings.objects.all().delete()
+            if present:
+                self.put(300, 450)
+            done = []
+
+            def meanwhile(queryset, *args, done=done, **kwargs):
+                if queryset.model is InternshipHoursSettings and not done:
+                    done.append(True)  # Also stops the recursion: the other change locks too.
+                    InternshipHoursSettings.objects.update_or_create(
+                        pk=1, defaults={"bachelor": 10, "master": 20}
+                    )
+                return real(queryset, *args, **kwargs)
+
+            with (
+                self.subTest(row_present=present),
+                mock.patch.object(
+                    QuerySet, "select_for_update", autospec=True, side_effect=meanwhile
+                ),
+            ):
+                self.put(300, 450)
+                self.assertEqual(done, [True], "the other change never happened")
+                self.assertEqual(self.rows(), [(300, 450)])
 
     def test_json_only(self):
         headers = self.bearer(self.admin) | {"content-type": "text/plain"}

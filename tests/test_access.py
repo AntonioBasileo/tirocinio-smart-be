@@ -23,7 +23,6 @@ ALL = (S, P, C, A)
 MATRIX = {
     ("GET", "/api/me"): ALL,
     ("POST", "/api/me/password"): ALL,
-    ("GET", "/api/audit-log"): (A,),
     ("GET", "/api/users"): (A,),
     ("POST", "/api/users/invitations"): (A,),
     ("POST", "/api/users/{user_id}/invitation"): (A,),

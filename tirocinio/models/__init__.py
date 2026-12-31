@@ -7,7 +7,6 @@ For MySQL 8.0.16 or later (the tests use SQLite):
 Django finds the models of the app here: they are split by role.
 """
 
-from tirocinio.models.admin import AuditLogEntry
 from tirocinio.models.common import (
     AccessEpoch,
     CodeLogin,
@@ -34,7 +33,6 @@ from tirocinio.models.common import (
 from tirocinio.models.student import PendingRegistration
 
 __all__ = [
-    "AuditLogEntry",
     "AccessEpoch",
     "CodeLogin",
     "Company",

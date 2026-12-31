@@ -49,7 +49,6 @@ SECURITY_HEADERS = {
 EXPECTED_PROTECTED = {
     ("GET", "/api/me"),
     ("POST", "/api/me/password"),
-    ("GET", "/api/audit-log"),
     ("GET", "/api/users"),
     ("POST", "/api/users/invitations"),
     ("POST", "/api/users/{user_id}/invitation"),

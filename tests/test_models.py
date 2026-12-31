@@ -12,7 +12,6 @@ from pydantic import TypeAdapter
 from api.schemas.common import OptionalText
 from tests.support import PASSWORD, make_company, make_user
 from tirocinio.models import (
-    AuditLogEntry,
     Company,
     Internship,
     InternshipHoursSettings,
@@ -280,21 +279,36 @@ class ChoiceLengthTests(SimpleTestCase):
 
 
 class MigrationTests(TransactionTestCase):
+    TABLE = "tirocinio_auditlogentry"
+
     def tables(self):
         return set(connection.introspection.table_names())
 
-    def test_the_audit_log_is_added_to_the_first_schema(self):
-        executor = MigrationExecutor(connection)
-        latest = executor.loader.graph.leaf_nodes("tirocinio")
-        self.assertEqual(latest, [("tirocinio", "0002_auditlogentry")])
-        table = AuditLogEntry._meta.db_table
+    def test_the_audit_log_is_dropped_and_the_other_data_stays(self):
+        before = [("tirocinio", "0002_auditlogentry")]
+        latest = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
+        self.assertEqual(latest, [("tirocinio", "0003_delete_auditlogentry")])
         try:
-            executor.migrate([("tirocinio", "0001_initial")])
-            self.assertNotIn(table, self.tables())
-            user = make_user()
             executor = MigrationExecutor(connection)
-            executor.migrate(latest)
-            self.assertIn(table, self.tables())
-            self.assertTrue(User.objects.filter(pk=user.pk).exists())
+            executor.migrate(before)
+            self.assertIn(self.TABLE, self.tables())
+            executor = MigrationExecutor(connection)
+            apps = executor.loader.project_state(before).apps
+            entry = apps.get_model("tirocinio", "AuditLogEntry")
+            user = make_user()
+            company = make_company(make_user("hr@acme.test", Role.COMPANY))
+            entry.objects.create(
+                action="USER_INVITED",
+                actor_id=user.pk,
+                actor_email=user.email,
+                target_email="someone@unisa.it",
+            )
+            self.assertEqual(entry.objects.count(), 1)
+
+            MigrationExecutor(connection).migrate(latest)
+
+            self.assertNotIn(self.TABLE, self.tables())
+            self.assertEqual(User.objects.get(pk=user.pk).email, user.email)
+            self.assertEqual(Company.objects.get(pk=company.pk).delegate_id, company.delegate_id)
         finally:
             MigrationExecutor(connection).migrate(latest)

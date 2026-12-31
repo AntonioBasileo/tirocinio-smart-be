@@ -17,11 +17,14 @@ Quattro ruoli, ciascuno con i propri endpoint:
 - **Professore:** segue gli studenti che lo hanno scelto, propone offerte, approva richieste e registro.
 - **Delegato dell'azienda:** gestisce le offerte, approva richieste e giornate, lascia un feedback.
 - **Admin:** invita professori e admin, inserisce le aziende, gestisce utenti, convenzioni e ore
-  predefinite, interrompe tirocini e legge il registro delle proprie azioni.
+  predefinite e interrompe tirocini.
 
 Un tirocinio passa da `PENDING_PROFESSOR` a `PENDING_COMPANY`, `ACTIVE` e `COMPLETED`; può finire `REJECTED`,
 `CANCELLED` o `INTERRUPTED`. Diventa `COMPLETED` quando il professore approva il registro, a monte ore
 raggiunto.
+
+Nel registro delle presenze si inseriscono e si correggono solo giornate dal giorno in cui il tirocinio è
+diventato attivo (`startedAt`, data italiana) fino a oggi.
 
 L'elenco degli endpoint è nei file di `api/routes/`; con `DJANGO_DEBUG=true` lo schema completo, con corpi e
 risposte, è in `GET /api/openapi.json`.
@@ -110,6 +113,7 @@ Regole di lettura (sono in cima a `config/settings.py`):
 - `PYTHON_DOTENV_DISABLED=1` disattiva la lettura del file. `config/test_settings.py` la imposta da sé; un
   processo figlio con un ambiente costruito da zero deve riceverla esplicitamente.
 - Il file serve per lo sviluppo: su un server le variabili le fornisce l'ambiente di esecuzione.
+
 Le altre variabili sono facoltative:
 
 | Variabile | Valore predefinito | Note |
@@ -162,8 +166,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
   riservare a un secondo utente.
 - Le date sono salvate in UTC.
 
-La migrazione iniziale non è mai stata applicata a un MySQL: l'SQL è stato solo generato senza connessione.
-Dopo `migrate` controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
+Le migrazioni `0001` e `0002` risultano applicate senza errori a un MySQL; la `0003`, che elimina la tabella
+del vecchio registro delle azioni con il suo contenuto, è stata provata solo su SQLite. Dopo `migrate`
+controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
 
 ## Avvio
 
@@ -208,7 +213,7 @@ viste, URLconf né middleware di Django.
 - In `tirocinio/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
   visibilità, pagine), `accounts.py` (accessi e password), `invitations.py`, `catalog.py` (offerte),
   `internships.py` e `register.py` (registro, notifiche, feedback). Si importa il modulo che serve:
-  `__init__.py` non riespone nulla. `audit.py` scrive il registro delle azioni.
+  `__init__.py` non riespone nulla.
 - I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
   li cerca lì.
 - Gli endpoint sono funzioni `def` (non `async`): `DatabaseRoute` chiude la connessione nello stesso
@@ -220,9 +225,6 @@ viste, URLconf né middleware di Django.
   transazioni. Prima il ruolo (dipendenza del router), poi il filtro di proprietà nella query: ciò che non
   si può vedere risponde 404. Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le
   righe, perché nel frattempo può essere stato revocato.
-- Ogni azione dell'amministratore che cambia utenti, aziende, tirocini o ore si registra con `record` di
-  `tirocinio/services/common/audit.py`, nella stessa transazione (anche le offerte, se agisce l'admin). Nel registro non vanno token, link, motivi,
-  matricole né dati di studenti eliminati.
 - Le righe si bloccano sempre in quest'ordine: utenti, azienda, offerta, profilo dello studente, tirocinio.
   Fanno eccezione le scritture del delegato e la sua sostituzione: prima l'azienda, poi il delegato.
 - Le regole violate sono `RuleViolation`; stato e testo di ogni codice stanno in `api/errors.py`.
@@ -260,8 +262,6 @@ I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*
 
 ## Prima della produzione
 
-- Decidere per quanto conservare il registro delle azioni dell'admin: oggi non ha scadenza e contiene email
-  dello staff, dei delegati e degli studenti (queste fino alla loro eliminazione).
 - Impostare `DJANGO_FRONTEND_URL` (link nelle email ed emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
   `DJANGO_DEBUG` spento il server non si avvia se l'URL non è `https`, se gli host contengono jolly (`*` o
   un punto iniziale) o se `DJANGO_CSRF_TRUSTED_ORIGINS` contiene origini non `https` o jolly.

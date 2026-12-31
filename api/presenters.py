@@ -63,10 +63,6 @@ def professor(row: models.User, with_email: bool) -> common_schemas.Professor:
     )
 
 
-def audit_entry(row: models.AuditLogEntry) -> admin_schemas.AuditEntry:
-    return admin_schemas.AuditEntry.model_validate(row, from_attributes=True)
-
-
 def company(row: models.Company) -> admin_schemas.CompanyOutput:
     return admin_schemas.CompanyOutput(
         id=row.id,

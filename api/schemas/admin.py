@@ -1,6 +1,5 @@
 """Requests and responses of the administrator only, in camel case."""
 
-from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -18,7 +17,7 @@ from api.schemas.common import (
     _optional_text,
     _text,
 )
-from tirocinio.models import AuditLogEntry, Company
+from tirocinio.models import Company
 from tirocinio.models import User as UserModel
 
 Website = Annotated[_optional_text(200), _checked(URLValidator(schemes=["http", "https"]))]
@@ -77,24 +76,3 @@ class CompanyOutput(Output):
     description: OptionalText
     agreement_status: Company.AgreementStatus
     delegate: ManagedUser
-
-
-class AuditEntry(Output):
-    """What does not concern the action is null."""
-
-    id: UUID
-    created_at: datetime
-    action: AuditLogEntry.Action
-    actor_id: UUID
-    actor_email: str
-    target_id: UUID | None
-    target_email: OptionalText
-    previous_email: OptionalText
-    company_name: OptionalText
-    role: OptionalText
-    agreement_status: OptionalText
-    offer_status: OptionalText
-    replacement_professor_id: UUID | None
-    replacement_professor_email: OptionalText
-    bachelor_hours: int | None
-    master_hours: int | None

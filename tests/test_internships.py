@@ -197,6 +197,26 @@ class RemovedRequestTests(WorldTestCase):
         self.assertEqual(Notification.objects.count(), 2)
         self.assert_can_ask_again()
 
+    def test_closing_an_offer_by_the_administrator(self):
+        body = offer_body(status="CLOSED")
+        self.ok(self.admin, "PUT", f"/api/offers/{self.offer.id}", body)
+        self.assert_removed()
+
+    def test_ending_an_agreement_is_all_or_nothing(self):
+        with (
+            mock.patch(
+                "tirocinio.services.common.catalog.Notification.objects.bulk_create",
+                side_effect=RuntimeError,
+            ),
+            self.assertLogs("api.main", "ERROR"),
+        ):
+            path = f"/api/companies/{self.company.id}/agreement"
+            self.ok(self.admin, "PUT", path, {"status": "INACTIVE"}, 500)
+        self.company.refresh_from_db()
+        self.assertEqual(self.company.agreement_status, "ACTIVE")
+        self.assertEqual(Internship.objects.count(), 4)
+        self.assertFalse(Notification.objects.exists())
+
     def test_ending_an_agreement(self):
         elsewhere = make_offer(self.other_company)
         student = make_student("s5@studenti.unisa.it", "0512100005", self.professor)

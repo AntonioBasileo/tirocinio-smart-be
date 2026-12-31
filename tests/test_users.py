@@ -4,6 +4,7 @@ import secrets
 from unittest import mock
 
 from django.core import mail
+from django.db import connection
 
 from tests.browser import Browser
 from tests.support import PASSWORD, later, make_user
@@ -363,6 +364,53 @@ class ErasureTests(WorldTestCase):
         )
         make_student(self.student.email, "0512100001")  # Email and number are free again.
 
+    def rows(self):
+        """Every row of every table, as lowercase text."""
+        found = []
+        with connection.cursor() as cursor:
+            for table in connection.introspection.table_names(cursor):
+                cursor.execute(f'SELECT * FROM "{table}"')  # noqa: S608  (names of the schema)
+                found += [(table, str(row).lower()) for row in cursor.fetchall()]
+        return found
+
+    def test_no_trace_in_the_database_nor_in_the_logs(self):
+        student = make_student(
+            "zelinda.q@studenti.unisa.it",
+            "0777123456",
+            self.professor,
+            first_name="Zelinda",
+            last_name="Quarantotto",
+        )
+        base = f"/api/users/{student.id}"
+        self.ok(self.admin, "PUT", base + "/student-number", {"studentNumber": "0777999999"})
+        running = self.internship("ACTIVE", student)
+        make_entry(running)
+        self.ok(self.admin, "POST", f"/api/internships/{running.id}/interrupt", {"reason": "x"})
+        self.tokens_for(student, Browser())
+        self.ok(None, "POST", "/api/auth/password-reset/request", {"email": student.email}, 202)
+        traces = (
+            "zelinda",
+            "quarantotto",
+            student.email,
+            "0777999999",
+            str(student.id),
+            student.id.hex,
+            str(running.id),
+            running.id.hex,
+        )
+        before = str(self.rows())
+        for trace in ("zelinda", student.email, "0777999999", student.id.hex, running.id.hex):
+            self.assertIn(trace, before)  # The control: the search does find them.
+
+        with self.assertLogs(level="DEBUG") as logs:
+            self.ok(self.admin, "POST", base + "/erase", {"confirmEmail": student.email}, 204)
+
+        rows = self.rows()
+        for trace in (*traces, "0777123456"):
+            with self.subTest(trace=trace):
+                self.assertEqual([table for table, row in rows if trace in row], [])
+                self.assertNotIn(trace, "\n".join(logs.output).lower())
+
     def test_all_or_nothing(self):
         before = self.counts()
         with (
@@ -387,6 +435,44 @@ class ErasureTests(WorldTestCase):
         Internship.objects.filter(pk=self.past.pk).update(status="ACTIVE")
         self.assertEqual(self.erase(status=409)["code"], "STUDENT_HAS_ACTIVE_INTERNSHIP")
         self.assertEqual(self.counts(), before)
+
+
+class UndoneActionTests(WorldTestCase):
+    """A step that fails leaves everything as it was, and sends no email."""
+
+    def state(self):
+        return [
+            list(model.objects.order_by("pk").values()) for model in (User, Company, OneTimeToken)
+        ]
+
+    def assert_undone(self, method, path, body=None):
+        self.bearer(self.admin)
+        before = self.state()
+        sent = len(mail.outbox)
+        with (
+            mock.patch.object(OneTimeToken.objects, "create", side_effect=RuntimeError),
+            self.assertLogs("api.main", "ERROR"),
+        ):
+            self.ok(self.admin, method, path, body, 500)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(mail.outbox), sent)
+
+    def test_invitation_and_new_company(self):
+        person = {"email": "new@unisa.it", "firstName": "A", "lastName": "B"}
+        self.assert_undone("POST", "/api/users/invitations", person | {"role": "PROFESSOR"})
+        company = {"name": "Nuova", "vatNumber": "IT777", "delegate": person}
+        self.assert_undone("POST", "/api/companies", company)
+
+    def test_a_failed_resend_keeps_the_old_link(self):
+        person = {"email": "new@unisa.it", "firstName": "A", "lastName": "B", "role": "ADMIN"}
+        made = self.ok(self.admin, "POST", "/api/users/invitations", person, 201)
+        link = token_in_the_last_email()
+        self.assert_undone("POST", f"/api/users/{made['id']}/invitation")
+        self.ok(None, "POST", "/api/invitations/lookup", {"token": link})
+
+    def test_reactivation(self):
+        user = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
+        self.assert_undone("POST", f"/api/users/{user.id}/reactivate")
 
 
 class StudentNumberAndListTests(WorldTestCase):
