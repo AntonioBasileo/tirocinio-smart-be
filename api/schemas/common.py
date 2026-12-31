@@ -329,6 +329,8 @@ class NotificationOutput(Output):
     offer_title: str | None
     company_name: str | None
     professor: PersonRef | None
+    administrator: PersonRef | None
+    actor: PersonRef | None
     created_at: datetime
     read_at: datetime | None
 

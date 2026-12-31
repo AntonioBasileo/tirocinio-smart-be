@@ -4,7 +4,6 @@ import uuid
 from typing import Any
 
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
-from django.contrib.auth.models import PermissionsMixin
 from django.core.validators import URLValidator
 from django.db import models, transaction
 from django.db.models import F, Q
@@ -57,7 +56,7 @@ class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
         return self.get(email=(username or "").strip().lower())
 
 
-class User(UUIDModel, AbstractBaseUser, PermissionsMixin):
+class User(UUIDModel, AbstractBaseUser):
     class Status(models.TextChoices):
         ACTIVE = "ACTIVE"
         DISABLED = "DISABLED"  # Deactivated by an administrator (tirocinio.services.admin).
@@ -66,6 +65,9 @@ class User(UUIDModel, AbstractBaseUser, PermissionsMixin):
     first_name = models.CharField(max_length=100)
     last_name = models.CharField(max_length=100)
     role = models.CharField(max_length=16, choices=Role)
+    # Set by createsuperuser. Access follows the role: there are no Django groups nor permissions,
+    # so no PermissionsMixin and no tables linking the users to them.
+    is_superuser = models.BooleanField(default=False)
     status = models.CharField(max_length=16, choices=Status, default=Status.ACTIVE)
     # Every sign-in, code and token records it: raising it ends them (services.common.accounts).
     session_epoch = models.PositiveIntegerField(default=0, editable=False)
@@ -319,6 +321,9 @@ class Notification(UUIDModel):
         PROFESSOR_DEACTIVATED = "PROFESSOR_DEACTIVATED"  # To the other administrators.
         ACCOUNT_DEACTIVATED = "ACCOUNT_DEACTIVATED"  # Read if the account is reactivated.
         DELEGATE_REPLACED = "DELEGATE_REPLACED"
+        # To the other administrators.
+        ADMIN_DEACTIVATED = "ADMIN_DEACTIVATED"
+        ADMIN_PASSWORD_RESET = "ADMIN_PASSWORD_RESET"  # noqa: S105
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="notifications")
     type = models.CharField(max_length=32, choices=Type)
@@ -331,6 +336,13 @@ class Notification(UUIDModel):
         User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
     )
     company = models.ForeignKey(Company, null=True, blank=True, on_delete=models.CASCADE)
+    # The administrator it happened to, and the one who did it.
+    administrator = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    )
+    actor = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     read_at = models.DateTimeField(null=True, blank=True)
 

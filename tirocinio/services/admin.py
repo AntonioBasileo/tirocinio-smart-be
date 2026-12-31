@@ -4,7 +4,6 @@ Rows are locked in this order: users, company, offer, student profile, internshi
 and the replacement of a delegate lock the company before the delegate.
 """
 
-import logging
 from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
@@ -27,11 +26,15 @@ from tirocinio.models import (
     User,
 )
 from tirocinio.rules import RuleViolation
-from tirocinio.services.common import accounts, catalog, internships, lookups, temporary_passwords
+from tirocinio.services.common import (
+    accounts,
+    audit,
+    catalog,
+    internships,
+    lookups,
+    temporary_passwords,
+)
 from tirocinio.throttle import reset_attempts
-
-logger = logging.getLogger(__name__)
-
 
 USER_SORT = {
     "lastName": "last_name",
@@ -105,6 +108,7 @@ def _new_profile(
 
 @transaction.atomic
 def create_user(
+    admin: User,
     email: str,
     first_name: str,
     last_name: str,
@@ -117,7 +121,16 @@ def create_user(
     if role == Role.STUDENT:
         _new_profile(user, **profile)
     credential = temporary_passwords.issue(user)
+    _record_on(admin, "create", user)
     return managed_users().get(pk=user.pk), credential
+
+
+def _record_on(admin: User, verb: str, user: User, **ids: UUID) -> None:
+    """The action names the role of the account; the id of a student is left out."""
+    role = "delegate" if user.role == Role.COMPANY else user.role.lower()
+    if user.role != Role.STUDENT:
+        ids = {"user": user.pk, **ids}
+    audit.record(admin, f"{verb}_{role}", **ids)
 
 
 def _notify(recipients: Iterable[UUID], kind: Notification.Type, **about: Any) -> None:
@@ -138,8 +151,15 @@ def _issue_for_existing(admin: User, user: User) -> temporary_passwords.Credenti
     # Who was refused for too many attempts can use the new password at once, from any network.
     # The limit of an address over all the accounts stays.
     reset_attempts(f"user:{user.pk}")
-    logger.warning("Temporary password for user %s set by administrator %s", user.pk, admin.pk)
+    if user.role == Role.ADMIN:
+        _tell_administrators(admin, Notification.Type.ADMIN_PASSWORD_RESET, user)
     return credential
+
+
+def _tell_administrators(actor: User, kind: Notification.Type, administrator: User) -> None:
+    """Who else administers is told what happened to one of them, and by whom."""
+    others = _other_administrators(actor).exclude(pk=administrator.pk)
+    _notify(others, kind, administrator=administrator, actor=actor)
 
 
 @transaction.atomic
@@ -152,6 +172,7 @@ def reset_password(admin: User, user_id: str) -> tuple[User, temporary_passwords
     if user.status == User.Status.DISABLED:
         raise RuleViolation("USER_DEACTIVATED")
     credential = _issue_for_existing(admin, user)
+    _record_on(admin, "reset_password", user)
     return managed_users().get(pk=user.pk), credential
 
 
@@ -214,6 +235,10 @@ def deactivate(admin: User, user_id: str, replacement_id: UUID | None) -> User:
             others = _other_administrators(admin)
             _notify(others, Notification.Type.PROFESSOR_DEACTIVATED, professor=user)
             _notify([user.pk], Notification.Type.ACCOUNT_DEACTIVATED)
+        elif user.role == Role.ADMIN:
+            _tell_administrators(admin, Notification.Type.ADMIN_DEACTIVATED, user)
+        replaced = {"replacement": replacement_id} if students else {}
+        _record_on(admin, "deactivate", user, **replaced)
     return managed_users().get(pk=user.pk)
 
 
@@ -239,6 +264,7 @@ def reactivate(admin: User, user_id: str) -> tuple[User, temporary_passwords.Cre
     user.status = User.Status.ACTIVE
     user.save(update_fields=["status"])
     credential = _issue_for_existing(admin, user)
+    _record_on(admin, "reactivate", user)
     return managed_users().get(pk=user.pk), credential
 
 
@@ -268,23 +294,26 @@ def erase_student(admin: User, user_id: str, confirm_email: str) -> None:
     for model in (get_grant_model(), get_refresh_token_model(), get_access_token_model()):
         model.objects.filter(user=user).delete()
     reset_attempts(f"user:{user.pk}")
+    audit.record(admin, "erase_student")
     user.delete()  # With its sign-ins.
-    logger.warning("A student has been erased by administrator %s", admin.pk)
 
 
 @transaction.atomic
-def set_student_number(user_id: str, student_number: str) -> User:
+def set_student_number(admin: User, user_id: str, student_number: str) -> User:
     """Correction by an administrator."""
     profiles = StudentProfile.objects.select_for_update()
     profile = profiles.get(user_id=lookups.uuid_of(user_id, StudentProfile))
     if StudentProfile.objects.filter(student_number=student_number).exclude(pk=profile.pk).exists():
         raise RuleViolation("STUDENT_NUMBER_TAKEN", "studentNumber")
+    changed = profile.student_number != student_number
     profile.student_number = student_number
     try:
         with transaction.atomic():
             profile.save(update_fields=["student_number"])
     except IntegrityError:
         raise RuleViolation("STUDENT_NUMBER_TAKEN", "studentNumber") from None
+    if changed:
+        audit.record(admin, "set_student_number")
     return managed_users().get(pk=profile.pk)
 
 
@@ -310,7 +339,7 @@ def normalize_vat_number(value: str) -> str:
 
 @transaction.atomic
 def create_company(
-    data: dict[str, Any], delegate: dict[str, str]
+    admin: User, data: dict[str, Any], delegate: dict[str, str]
 ) -> tuple[Company, temporary_passwords.Credential]:
     """The company, born with an active agreement, and the account of its delegate."""
     data["vat_number"] = normalize_vat_number(data["vat_number"])
@@ -323,6 +352,7 @@ def create_company(
             company = Company.objects.create(delegate=user, **data)
     except IntegrityError:  # Created meanwhile.
         raise RuleViolation("VAT_NUMBER_ALREADY_USED", "vatNumber") from None
+    audit.record(admin, "create_company", company=company.pk, user=user.pk)
     return company, credential
 
 
@@ -343,6 +373,7 @@ def replace_delegate(
     if company.delegate_id != previous_id:
         raise RuleViolation("DELEGATE_REPLACED")  # By another request, meanwhile.
     previous = User.objects.select_for_update().get(pk=previous_id)
+    ids = {"company": company.pk, "previous": previous.pk}  # It may be deleted below.
     user = _new_user(role=Role.COMPANY, **delegate)
     credential = temporary_passwords.issue(user)
     company.delegate = user
@@ -359,12 +390,16 @@ def replace_delegate(
     recipients = students | set(followers.values_list("professor_id", flat=True))
     recipients |= set(_other_administrators(admin))
     _notify(recipients, Notification.Type.DELEGATE_REPLACED, company=company)
+    audit.record(admin, "replace_delegate", user=user.pk, **ids)
     return companies().get(pk=company.pk), credential
 
 
 @transaction.atomic
-def set_agreement(company_id: str, status: str) -> Company:
+def set_agreement(admin: User, company_id: str, status: str) -> Company:
     company = lookups.get(Company.objects.select_for_update(), company_id)
+    if company.agreement_status != status:
+        verb = "activate" if status == Company.AgreementStatus.ACTIVE else "end"
+        audit.record(admin, f"{verb}_agreement", company=company.pk)
     company.agreement_status = status
     company.save(update_fields=["agreement_status"])
     if status == Company.AgreementStatus.INACTIVE:
@@ -373,7 +408,10 @@ def set_agreement(company_id: str, status: str) -> Company:
 
 
 @transaction.atomic
-def set_default_hours(bachelor: int, master: int) -> InternshipHoursSettings:
+def set_default_hours(admin: User, bachelor: int, master: int) -> InternshipHoursSettings:
+    before = catalog.default_hours()
+    if (before.bachelor, before.master) != (bachelor, master):
+        audit.record(admin, "set_default_hours")
     row, _ = InternshipHoursSettings.objects.update_or_create(
         pk=1, defaults={"bachelor": bachelor, "master": master}
     )
@@ -396,4 +434,5 @@ def interrupt(admin: User, internship_id: str, reason: str) -> Internship:
         internship=found,
         offer_id=found.offer_id,
     )
+    audit.record(admin, "interrupt_internship")
     return internships.internship(admin, internship_id)

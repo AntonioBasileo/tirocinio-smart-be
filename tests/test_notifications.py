@@ -10,6 +10,7 @@ from django.test import SimpleTestCase
 from tests.support import frozen_at, make_user
 from tests.world import WorldTestCase, make_offer, make_student
 from tirocinio.models import Notification, Role
+from tirocinio.services import admin as admin_services
 
 ROOT = Path(__file__).resolve().parent.parent
 PATH = "/api/notifications"
@@ -86,9 +87,113 @@ class ProfessorDeactivationTests(EventTestCase):
         types = Notification.objects.filter(user=lonely).values_list("type", flat=True)
         self.assertEqual(sorted(types), ["ACCOUNT_DEACTIVATED", "PASSWORD_RESET_BY_ADMIN"])
 
-    def test_nothing_for_an_administrator(self):
+    def test_an_administrator_with_nobody_else_to_tell(self):
         self.post(self.second, "deactivate", {})
         self.assertEqual(self.told(), [])
+
+
+class AdministratorNotificationTests(EventTestCase):
+    """What happens to an administrator is told to the other active ones, never to who acted."""
+
+    def setUp(self):
+        super().setUp()
+        self.third = make_user("admin4@unisa.it", Role.ADMIN, first_name="Carla")
+
+    def among_administrators(self):
+        return sorted(
+            (n.user.email, n.type, n.administrator_id, n.actor_id)
+            for n in Notification.objects.filter(type__startswith="ADMIN_").select_related("user")
+        )
+
+    def row(self, recipient, kind):
+        return (recipient.email, kind, self.second.pk, self.admin.pk)
+
+    def test_a_deactivation(self):
+        self.post(self.second, "deactivate", {})
+        self.post(self.second, "deactivate", {})  # Again: nobody is told twice.
+        self.assertEqual(Notification.objects.count(), 1)
+        self.assertEqual(self.among_administrators(), [self.row(self.third, "ADMIN_DEACTIVATED")])
+
+        (seen,) = self.ok(self.third, "GET", PATH)["items"]
+        self.assertEqual(
+            seen["administrator"],
+            {"id": str(self.second.id), "firstName": "Mario", "lastName": "Rossi"},
+        )
+        self.assertEqual(
+            seen["actor"], {"id": str(self.admin.id), "firstName": "Mario", "lastName": "Rossi"}
+        )
+        for name in ("professor", "companyName", "internshipId", "offerTitle"):
+            self.assertIsNone(seen[name], name)
+
+    def test_a_new_password_and_a_reactivation(self):
+        self.post(self.second, "temporary-password")
+        expected = [self.row(self.third, "ADMIN_PASSWORD_RESET")]
+        self.assertEqual(self.among_administrators(), expected)
+        (own,) = Notification.objects.filter(user=self.second)
+        self.assertEqual(
+            (own.type, own.administrator_id, own.actor_id), ("PASSWORD_RESET_BY_ADMIN", None, None)
+        )
+
+        self.post(self.second, "deactivate", {})
+        Notification.objects.all().delete()
+        self.post(self.second, "reactivate")
+        self.assertEqual(self.among_administrators(), expected)
+        self.assertEqual(Notification.objects.count(), 2)
+
+    def test_two_events_are_two_notifications(self):
+        self.post(self.second, "temporary-password")
+        self.post(self.second, "temporary-password")
+        self.assertEqual(
+            self.among_administrators(), [self.row(self.third, "ADMIN_PASSWORD_RESET")] * 2
+        )
+
+    def test_only_two_administrators(self):
+        self.third.delete()
+        self.post(self.second, "temporary-password")
+        self.post(self.second, "deactivate", {})
+        self.post(self.second, "reactivate")
+        self.assertEqual(self.among_administrators(), [])
+
+    def test_only_about_administrators_and_only_to_them(self):
+        self.post(self.professor, "temporary-password")
+        self.post(self.student, "temporary-password")
+        self.post(self.delegate, "temporary-password")
+        self.assertEqual(self.among_administrators(), [])
+
+        self.post(self.second, "temporary-password")
+        for user in (self.other_professor, self.other_student, self.other_delegate):
+            self.assertEqual(self.ok(user, "GET", PATH)["total"], 0)
+        (seen,) = self.ok(self.third, "GET", PATH)["items"]
+        self.refused(self.other_professor, "POST", f"{PATH}/{seen['id']}/read", 404, "NOT_FOUND")
+
+    def test_undone_with_the_action(self):
+        self.bearer(self.admin)
+        base = f"/api/users/{self.second.id}"
+        off = make_user("admin5@unisa.it", Role.ADMIN, status="DISABLED")
+        actions = (
+            (f"{base}/deactivate", {}),
+            (f"{base}/temporary-password", None),
+            (f"/api/users/{off.id}/reactivate", None),
+        )
+        failures = (
+            (Notification.objects, "bulk_create"),
+            (admin_services, "managed_users"),  # After the notifications were written.
+        )
+        for path, body in actions:
+            for target, name in failures:
+                with self.subTest(path=path, failing=name):
+                    with (
+                        mock.patch.object(target, name, side_effect=RuntimeError),
+                        self.assertLogs("api.main", "ERROR"),
+                    ):
+                        self.ok(self.admin, "POST", path, body, 500)
+                    self.assertEqual(Notification.objects.count(), 0)
+                    self.second.refresh_from_db()
+                    off.refresh_from_db()
+                    self.assertEqual(
+                        (self.second.status, self.second.must_change_password, off.status),
+                        ("ACTIVE", False, "DISABLED"),
+                    )
 
 
 class PasswordNotificationTests(EventTestCase):

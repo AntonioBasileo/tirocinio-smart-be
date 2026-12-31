@@ -20,7 +20,7 @@ from tirocinio.models import (
     User,
 )
 from tirocinio.rules import RuleViolation, clean_skills
-from tirocinio.services.common import lookups
+from tirocinio.services.common import audit, lookups
 
 OFFER_SORT = {"title": "title", "requiredHours": "required_hours", "degreeLevel": "degree_level"}
 
@@ -116,7 +116,10 @@ def create_offer(user: User, company_id: UUID | None, data: dict[str, Any]) -> O
         company = companies.get(pk=company_id)
     if company.agreement_status != Company.AgreementStatus.ACTIVE:
         raise RuleViolation("AGREEMENT_INACTIVE")
-    return Offer.objects.create(company=company, **_clean(data))
+    offer = Offer.objects.create(company=company, **_clean(data))
+    if user.role == Role.ADMIN:
+        audit.record(user, "create_offer", offer=offer.pk, company=company.pk)
+    return offer
 
 
 @transaction.atomic
@@ -125,9 +128,13 @@ def update_offer(user: User, offer_id: str, data: dict[str, Any]) -> Offer:
     offer = lock_offer(lookups.get(visible_offers(user), offer_id).pk)
     # Checked again now that the company is locked: its delegate may have been replaced.
     lookups.get(visible_offers(user), offer.pk)
-    for name, value in _clean(data).items():
+    data = _clean(data)
+    changed = any(getattr(offer, name) != value for name, value in data.items())
+    for name, value in data.items():
         setattr(offer, name, value)
     offer.save()
+    if changed and user.role == Role.ADMIN:
+        audit.record(user, "update_offer", offer=offer.pk, company=offer.company_id)
     if offer.status == Offer.Status.CLOSED:
         remove_pending(offer=offer)
     return offer

@@ -123,7 +123,7 @@ def notifications_of(
 ) -> lookups.Page[Notification]:
     """The user's own ones, from the newest."""
     found = Notification.objects.select_related(
-        "offer", "offer__company", "company", "professor"
+        "offer", "offer__company", "company", "professor", "administrator", "actor"
     ).filter(user=user)
     if read is not None:
         found = found.filter(read_at__isnull=not read)

@@ -282,10 +282,14 @@ class ChoiceLengthTests(SimpleTestCase):
 class MigrationTests(TransactionTestCase):
     AUDIT = "tirocinio_auditlogentry"
     REMOVED = {"tirocinio_onetimetoken", "tirocinio_pendingregistration"}
-    LATEST = [("tirocinio", "0006_remove_invitations_and_registrations")]
+    # The one these tests were written for: see test_the_latest_migration.
+    REVIEWED = ("tirocinio", "0008_remove_user_groups_and_permissions")
 
     def setUp(self):
-        self.addCleanup(self.migrate, self.LATEST)
+        # Read from the files: the database is always brought back to the current schema, so that
+        # a new migration cannot make the tests that follow fail.
+        self.latest = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
+        self.addCleanup(self.migrate, self.latest)
 
     def tables(self):
         return set(connection.introspection.table_names())
@@ -310,8 +314,11 @@ class MigrationTests(TransactionTestCase):
         )
 
     def test_the_latest_migration(self):
-        leaves = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
-        self.assertEqual(leaves, self.LATEST)
+        self.assertEqual(
+            self.latest,
+            [self.REVIEWED],
+            "A migration was added: cover what it does to existing data, then update REVIEWED.",
+        )
 
     def test_the_audit_log_is_dropped_and_the_other_data_stays(self):
         apps = self.back_to("0002_auditlogentry")
@@ -325,7 +332,7 @@ class MigrationTests(TransactionTestCase):
             target_email="someone@unisa.it",
         )
 
-        self.migrate(self.LATEST)
+        self.migrate(self.latest)
 
         self.assertNotIn(self.AUDIT, self.tables())
         self.assertEqual(User.objects.get(pk=user.pk).email, user.email)
@@ -357,7 +364,7 @@ class MigrationTests(TransactionTestCase):
             expires_at=tomorrow,
         )
 
-        self.migrate(self.LATEST)
+        self.migrate(self.latest)
 
         self.assertEqual(self.REMOVED & self.tables(), set())
         counter = LoginThrottle.objects.get(pk="counter")
@@ -375,3 +382,54 @@ class MigrationTests(TransactionTestCase):
             self.assertTrue(found.check_password(PASSWORD))
         self.assertEqual(Company.objects.get(pk=company.pk).delegate_id, delegate.pk)
         self.assertEqual(authenticate(username=admin.email, password=PASSWORD), users[admin.pk])
+
+    def test_notifications_are_kept_when_those_among_administrators_arrive(self):
+        apps = self.back_to("0006_remove_invitations_and_registrations")
+        admin = self.make(apps, "admin@unisa.it", "ADMIN")
+        professor = self.make(apps, "prof@unisa.it")
+        old = apps.get_model("tirocinio", "Notification").objects
+        read_at = timezone.now()
+        first = old.create(user=admin, type="PROFESSOR_DEACTIVATED", professor=professor)
+        second = old.create(user=professor, type="ACCOUNT_DEACTIVATED", read_at=read_at)
+
+        self.migrate(self.latest)
+
+        found = {row.pk: row for row in Notification.objects.all()}
+        self.assertEqual(set(found), {first.pk, second.pk})
+        for row in found.values():
+            self.assertEqual((row.administrator_id, row.actor_id), (None, None))
+        self.assertEqual(found[first.pk].professor_id, professor.pk)
+        self.assertEqual(
+            (found[second.pk].type, found[second.pk].read_at), ("ACCOUNT_DEACTIVATED", read_at)
+        )
+
+    def test_users_keep_everything_without_the_links_to_groups_and_permissions(self):
+        links = {"tirocinio_user_groups", "tirocinio_user_user_permissions"}
+        for index, name in enumerate(
+            (
+                "0002_auditlogentry",
+                "0003_delete_auditlogentry",
+                "0007_notifications_among_administrators",
+            )
+        ):
+            with self.subTest(since=name):
+                apps = self.back_to(name)
+                self.assertLessEqual(links, self.tables())
+                admin = self.make(apps, f"admin{index}@unisa.it", "ADMIN")
+                apps.get_model("tirocinio", "User").objects.filter(pk=admin.pk).update(
+                    is_superuser=True
+                )
+                professor = self.make(apps, f"prof{index}@unisa.it")
+                disabled = self.make(apps, f"off{index}@unisa.it", status="DISABLED")
+                made = (admin, professor, disabled)
+                before = [(u.pk, u.role, u.status, u.password) for u in made]
+
+                self.migrate(self.latest)
+
+                self.assertEqual(links & self.tables(), set())
+                found = [User.objects.get(pk=u.pk) for u in made]
+                self.assertEqual([(u.pk, u.role, u.status, u.password) for u in found], before)
+                self.assertEqual([u.is_superuser for u in found], [True, False, False])
+                for user in found[:2]:
+                    signed_in = authenticate(username=user.email, password=PASSWORD)
+                    self.assertEqual(signed_in, user)

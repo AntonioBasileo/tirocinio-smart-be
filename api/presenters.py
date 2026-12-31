@@ -223,6 +223,8 @@ def notification(row: models.Notification) -> common_schemas.NotificationOutput:
         offer_title=row.offer.title if row.offer else None,
         company_name=about_company.name if about_company else None,
         professor=person(row.professor) if row.professor else None,
+        administrator=person(row.administrator) if row.administrator else None,
+        actor=person(row.actor) if row.actor else None,
         created_at=row.created_at,
         read_at=row.read_at,
     )

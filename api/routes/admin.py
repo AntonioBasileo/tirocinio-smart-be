@@ -26,11 +26,13 @@ def list_users(
 
 
 @router.post("/users", status_code=201, dependencies=[JSON])
-def create_user(body: admin_schemas.NewUser) -> admin_schemas.UserWithPassword:
+def create_user(request: Request, body: admin_schemas.NewUser) -> admin_schemas.UserWithPassword:
     """A student comes with their profile."""
     profile = body.model_dump()
     person = {key: profile.pop(key) for key in ("email", "first_name", "last_name", "role")}
-    user, credential = admin_services.create_user(**person, profile=profile or None)
+    user, credential = admin_services.create_user(
+        request.state.user, **person, profile=profile or None
+    )
     return presenters.user_with_password(user, credential)
 
 
@@ -67,9 +69,9 @@ def erase_student(request: Request, user_id: str, body: admin_schemas.Erasure) -
 
 @router.put("/users/{user_id}/student-number", dependencies=[JSON])
 def set_student_number(
-    user_id: str, body: admin_schemas.StudentNumber
+    request: Request, user_id: str, body: admin_schemas.StudentNumber
 ) -> admin_schemas.ManagedUser:
-    user = admin_services.set_student_number(user_id, body.student_number)
+    user = admin_services.set_student_number(request.state.user, user_id, body.student_number)
     return presenters.managed_user(user)
 
 
@@ -86,15 +88,21 @@ def list_companies(
 
 
 @router.post("/companies", status_code=201, dependencies=[JSON])
-def create_company(body: admin_schemas.CompanyInput) -> admin_schemas.CompanyWithPassword:
+def create_company(
+    request: Request, body: admin_schemas.CompanyInput
+) -> admin_schemas.CompanyWithPassword:
     data = body.model_dump(exclude={"delegate"})
-    company, credential = admin_services.create_company(data, body.delegate.model_dump())
+    company, credential = admin_services.create_company(
+        request.state.user, data, body.delegate.model_dump()
+    )
     return presenters.company_with_password(company, credential)
 
 
 @router.put("/companies/{company_id}/agreement", dependencies=[JSON])
-def set_agreement(company_id: str, body: admin_schemas.Agreement) -> admin_schemas.CompanyOutput:
-    company = admin_services.set_agreement(company_id, body.status)
+def set_agreement(
+    request: Request, company_id: str, body: admin_schemas.Agreement
+) -> admin_schemas.CompanyOutput:
+    company = admin_services.set_agreement(request.state.user, company_id, body.status)
     return presenters.company(company)
 
 
@@ -118,8 +126,10 @@ def company_pending_requests(request: Request, company_id: str) -> common_schema
 
 
 @router.put("/settings/internship-hours", dependencies=[JSON])
-def set_default_hours(body: common_schemas.HourDefaults) -> common_schemas.HourDefaultsOutput:
-    row = admin_services.set_default_hours(body.bachelor, body.master)
+def set_default_hours(
+    request: Request, body: common_schemas.HourDefaults
+) -> common_schemas.HourDefaultsOutput:
+    row = admin_services.set_default_hours(request.state.user, body.bachelor, body.master)
     return common_schemas.HourDefaultsOutput.model_validate(row)
 
 

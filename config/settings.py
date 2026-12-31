@@ -94,6 +94,16 @@ if not DEBUG:
     if not FRONTEND_URL.startswith("https://"):
         raise ImproperlyConfigured("DJANGO_FRONTEND_URL must use https")
 
+# The lines of the application, administrator actions included, go to the standard error of the
+# server with their time. Django configures only its own loggers.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"dated": {"format": "{asctime} {levelname} {name}: {message}", "style": "{"}},
+    "handlers": {"stderr": {"class": "logging.StreamHandler", "formatter": "dated"}},
+    "loggers": {"tirocinio": {"handlers": ["stderr"], "level": "INFO"}},
+}
+
 # The only OAuth2 client: the Angular application (public, Authorization Code with PKCE).
 FRONTEND_CLIENT_ID = "tirocinio-smart-fe"
 

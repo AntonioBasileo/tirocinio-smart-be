@@ -63,13 +63,51 @@ dopo la password. `POST /api/auth/logout` chiude tutti i dispositivi.
 
 Chi conosce la password provvisoria può usarla al posto del titolare finché questi non ne sceglie una sua:
 un admin potrebbe quindi accedere come un altro utente. È un rischio accettato; ogni reimpostazione lascia
-una notifica all'utente e una riga di log con i soli identificativi.
+una notifica all'utente e una riga nel [log](#log-delle-azioni-dellamministratore).
 
 ### Notifiche
 
 Ognuno vede e segna solo le proprie: `GET /api/notifications` (paginato, dalla più recente, con
 `read=true|false`), `GET /api/notifications/unread-count`, `POST /api/notifications/{notification_id}/read` e
 `POST /api/notifications/read-all`.
+
+Quando un admin viene disattivato o riceve una nuova password (reimpostazione o riattivazione), gli altri
+admin attivi, tranne chi ha agito, ricevono una notifica con l'admin coinvolto e chi ha agito. Con due soli
+admin non c'è nessun altro da avvisare.
+
+### Log delle azioni dell'amministratore
+
+Ogni azione riuscita di un admin che cambia qualcosa scrive una riga sullo **standard error del server** (il
+terminale di `uvicorn`), solo dopo la conferma della transazione:
+
+```
+2026-12-31 10:15:00,123 WARNING tirocinio.services.admin.actions: Administrator action: admin=<id> action=create_professor user=<id>
+```
+
+Ci sono solo identificativi: mai email, nomi, matricole, motivi o password. Le righe sulle azioni che
+riguardano uno studente (creazione, reimpostazione, eliminazione, matricola, interruzione) non hanno l'id
+dello studente né del tirocinio, perché un log non si può ripulire quando lo studente viene eliminato. I
+comandi dati dal server (`createsuperuser`, `changepassword`) non vengono registrati. Il back end non salva
+il log su file: conservarlo, con la sua durata e chi può leggerlo, è compito di chi gestisce il server (per
+esempio redirigendo lo standard error o con journald). `--log-level` di uvicorn non cambia queste righe.
+
+### Log di accesso
+
+Il log di accesso di uvicorn (standard output) mostra metodo, percorso ed esito, **senza identificativi né
+parametri**: ogni parte del percorso che non è scritta nelle rotte diventa `{id}` e tutto ciò che segue `?`
+(ricerche con nomi, email o matricole comprese) viene tolto, così dopo l'eliminazione di uno studente non
+resta nulla di lui:
+
+```
+INFO:     127.0.0.1:50000 - "POST /api/users/{id}/erase HTTP/1.1" 204
+```
+
+Lo fa l'applicazione (`api/access_log.py`), senza opzioni da ricordare. Restano gli indirizzi IP dei client.
+`--log-level trace` registra le richieste intere: non usarlo con dati veri.
+
+**Un proxy davanti al back end ha un proprio log di accesso**, che il back end non controlla: va configurato
+allo stesso modo (nessun identificativo nei percorsi, nessuna query string, né nel `Referer`) oppure spento.
+Vale anche per quello che serve il front end.
 
 ### Risposte
 
@@ -191,7 +229,19 @@ del vecchio registro delle azioni con il suo contenuto, e le successive sono sta
 La `0005` rende attivo chi non aveva ancora accettato l'invito, con una password provvisoria già scaduta:
 l'admin gliene genera una. La `0006` elimina le tabelle degli inviti, dei link di recupero e delle
 registrazioni in sospeso, con il loro contenuto. Le variabili `DJANGO_EMAIL_*` rimaste in `.env.example` o
-nell'ambiente sono ignorate. Dopo `migrate`
+nell'ambiente sono ignorate. La `0007` aggiunge le notifiche tra admin.
+
+La `0008` elimina le due tabelle, sempre vuote, che collegavano gli utenti a gruppi e permessi di Django: i
+ruoli stanno nella colonna `role` di `tirocinio_user`. Restano `auth_group`, `auth_group_permissions`,
+`auth_permission` e `django_content_type`, che l'applicazione non usa: le creano le migrazioni di Django
+stesso (l'app `django.contrib.auth` serve per `createsuperuser`, `changepassword` e l'accesso) e toglierle
+farebbe fallire un database nuovo o un aggiornamento di Django. Lasciarle com'è: non vanno eliminate a mano.
+
+**Se `migrate` si interrompe a metà su MySQL, non rilanciarlo:** MySQL non annulla le modifiche alle tabelle
+già fatte, quindi il database resta a metà. Ripristinare il backup fatto prima, correggere la causa e solo
+allora rieseguire `migrate`. Fare sempre un backup prima di `migrate`.
+
+Dopo `migrate`
 controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
 
 ## Avvio
