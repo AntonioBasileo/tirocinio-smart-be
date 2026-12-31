@@ -326,6 +326,18 @@ I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*
 `--settings=config.test_settings` è obbligatorio: senza, le impostazioni puntano a MySQL. Con gli stessi
 `--settings=config.test_settings` si generano le migrazioni (`makemigrations`) senza toccare MySQL.
 
+## Changelog
+
+`CHANGELOG.md` elenca tutti i commit, dal più recente, raggruppati per giorno. Non va modificato a mano: a
+ogni push su `master`, comprese le pull request unite, `.github/workflows/changelog.yml` lo ricostruisce con
+[git-cliff](https://git-cliff.org), configurato in `.git-cliff/cliff.toml`, e lo salva con un proprio commit.
+
+- **Dopo ogni push eseguire `git pull --rebase`**, prima del successivo, per scaricare quel commit; con
+  modifiche non salvate aggiungere `--autostash`.
+- Mostra titolo, autore e data dei commit: non scrivere dati riservati nei titoli.
+- Le date sono in UTC: un commit fatto in Italia poco dopo mezzanotte finisce sotto il giorno prima.
+- Il push del workflow fallisce se `master` è protetto. Non dargli altri permessi per questo.
+
 ## Prima della produzione
 
 - Impostare `DJANGO_FRONTEND_URL` (emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
