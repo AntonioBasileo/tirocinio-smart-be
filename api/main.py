@@ -17,6 +17,7 @@ from tirocinio.models import Role
 from tirocinio.rules import RuleViolation
 from tirocinio.services.common.accounts import TooManyAttempts, WeakPassword
 
+from .access_log import redact_access_log
 from .auth import PUBLIC, AuthMiddleware
 from .errors import RULE_ERRORS, ApiError, http_problem, problem
 from .routes import ROUTERS
@@ -179,6 +180,7 @@ def create_app() -> FastAPI:
     )
     for router in ROUTERS:
         app.include_router(router)
+    redact_access_log(ROUTERS)
     _register_error_handlers(app)
 
     # The last added comes first.
