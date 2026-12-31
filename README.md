@@ -67,8 +67,21 @@ python3 -m venv .venv
 
 ## Configurazione
 
-Solo variabili d'ambiente. Il repository non contiene un file di esempio: in locale creare `.env` nella
-cartella del progetto (git lo ignora) con questo contenuto, da compilare. Nessun valore va nel repository.
+Le impostazioni leggono solo variabili d'ambiente. In locale si scrivono nel file `.env.example` nella
+cartella del progetto: **è letto da solo** da `config/settings.py`, quindi da qualunque comando o programma
+che carica le impostazioni (`manage.py`, il server, PyCharm, script propri).
+
+> **`.env.example` contiene i valori veri.** In questo progetto, al contrario di quanto suggerisce il nome,
+> non è un modello da condividere: contiene password e chiave segreta. Git lo ignora (riga
+> `/.env.example` di `.gitignore`, da non togliere: è l'unica protezione contro un commit per errore). Non
+> condividerlo, non copiarne il contenuto altrove, non aggiungerlo con `git add -f`, e proteggerlo con
+> `chmod 600 .env.example`.
+
+Il repository non contiene un modello: creare il file con questo contenuto, da compilare.
+
+> **Attenzione:** `migrate`, `createsuperuser`, `create_frontend_client`, il server e gli altri comandi usano
+> il database indicato in `.env.example`, senza chiedere conferma. Controllare a quale database punta prima di
+> eseguirli.
 
 ```sh
 DJANGO_SECRET_KEY=''          # obbligatoria, vedi sotto
@@ -86,13 +99,17 @@ La chiave segreta si genera così, e si incolla tra gli apici di `DJANGO_SECRET_
 python3 -c 'import secrets; print(secrets.token_urlsafe(50))'
 ```
 
-Il file non viene letto da solo. Va caricato in ogni nuovo terminale:
+Regole di lettura (sono in cima a `config/settings.py`):
 
-```sh
-chmod 600 .env
-set -a; . ./.env; set +a
-```
-
+- Si legge solo `.env.example` nella cartella del progetto, da qualunque cartella si avvii il comando. Nessun
+  altro file, per esempio `.env`, viene caricato. Se il file non c'è non è un errore.
+- **Le variabili già presenti nell'ambiente hanno la precedenza** sul file, anche se vuote. Se in un terminale
+  si erano caricate le variabili a mano (`set -a; . ./.env.example`), le modifiche al file valgono solo in un terminale
+  nuovo.
+- `${...}` non viene espanso: i valori sono letti come sono scritti.
+- `PYTHON_DOTENV_DISABLED=1` disattiva la lettura del file. `config/test_settings.py` la imposta da sé; un
+  processo figlio con un ambiente costruito da zero deve riceverla esplicitamente.
+- Il file serve per lo sviluppo: su un server le variabili le fornisce l'ambiente di esecuzione.
 Le altre variabili sono facoltative:
 
 | Variabile | Valore predefinito | Note |
@@ -118,9 +135,9 @@ Le altre variabili sono facoltative:
 | `DB_PASSWORD` | nessuno | obbligatoria; tra apici singoli se contiene spazi o simboli |
 | `DB_SSL_CA` | nessuno | certificato della CA, obbligatorio se il database è su un'altra macchina |
 
-Il file `.env` è letto dalla shell con `set -a; . ./.env; set +a`: tra apici singoli spazi e simboli
-restano invariati. Un apice singolo dentro il valore si scrive `'\''` (per esempio `'it'\''s'`). Senza
-nome, utente o password il server non parte e dice quale variabile manca, senza mostrare valori.
+In `.env.example`, tra apici singoli spazi e simboli restano invariati, con due eccezioni: un apice singolo dentro
+il valore si scrive `\'` (per esempio `'it\'s'`) e una barra rovesciata `\\`. Senza nome, utente o password
+il server non parte e dice quale variabile manca, senza mostrare valori.
 
 In sviluppo su `http://localhost` serve `DJANGO_DEBUG=true`: senza, i cookie sono `Secure` e i redirect URI
 devono essere `https`.
@@ -150,14 +167,24 @@ Dopo `migrate` controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `
 
 ## Avvio
 
-`migrate` e gli altri comandi scrivono nel database configurato: controllare le variabili prima.
+Una volta sola: [installare](#installazione) le dipendenze, [preparare MySQL](#preparare-mysql) e compilare
+`.env.example` (vedi [Configurazione](#configurazione), con `DJANGO_DEBUG='true'` in locale). Poi, dalla cartella del
+progetto:
 
 ```sh
-.venv/bin/python manage.py migrate
-.venv/bin/python manage.py createsuperuser   # primo amministratore
-.venv/bin/python manage.py create_frontend_client http://localhost:4200/auth/callback
-.venv/bin/uvicorn config.asgi:app --port 8080
+.venv/bin/python manage.py check             # controlla la configurazione, senza collegarsi al database
+.venv/bin/python manage.py migrate           # scrive nel database di .env.example; anche dopo ogni nuova migrazione
+.venv/bin/python manage.py createsuperuser   # primo amministratore, una volta
+.venv/bin/python manage.py create_frontend_client http://localhost:4200/auth/callback   # una volta
+.venv/bin/uvicorn config.asgi:app --port 8080   # a ogni avvio
 ```
+
+Non serve caricare le variabili nel terminale.
+
+**PyCharm:** anche i pulsanti Run e Debug leggono `.env.example`, senza configurare variabili. Per il server creare
+una configurazione Python con "module name" `uvicorn`, parametri `config.asgi:app --port 8080` e cartella di
+lavoro la radice del progetto. Non usare `runserver` né la configurazione "Django server": le API sono
+FastAPI.
 
 `createsuperuser` chiede email, nome, cognome e password. `create_frontend_client` registra il client
 OAuth2 con l'indirizzo di ritorno del front end: senza, l'accesso non funziona.
@@ -227,7 +254,8 @@ segnala all'avvio.
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
-I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*`. Con gli stessi
+I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*`, anche quelle di `.env.example`.
+`--settings=config.test_settings` è obbligatorio: senza, le impostazioni puntano a MySQL. Con gli stessi
 `--settings=config.test_settings` si generano le migrazioni (`makemigrations`) senza toccare MySQL.
 
 ## Prima della produzione

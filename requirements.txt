@@ -21,6 +21,7 @@ pycparser==3.12
 pydantic==2.14.4
 pydantic-core==2.50.5
 PyMySQL==1.2.4
+python-dotenv==1.2.5
 requests==2.34.2
 sqlparse==0.6.1
 starlette==1.11.2

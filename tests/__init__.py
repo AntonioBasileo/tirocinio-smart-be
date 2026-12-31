@@ -2,5 +2,9 @@
 
 from django.conf import settings
 
+from tests import child_processes
+
+child_processes.install()
+
 if settings.DATABASES["default"]["ENGINE"] != "django.db.backends.sqlite3":
     raise RuntimeError("Run the tests with --settings=config.test_settings")

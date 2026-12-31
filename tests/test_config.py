@@ -31,6 +31,7 @@ def load_settings(code, **env):
         "PATH": os.environ.get("PATH", ""),
         "DJANGO_SETTINGS_MODULE": "config.settings",
         "DJANGO_SECRET_KEY": "only-for-this-subprocess-" + "x" * 40,
+        "PYTHON_DOTENV_DISABLED": "1",  # Never the file of real values of the developer.
     } | DATABASE
     return subprocess.run(  # noqa: S603  (fixed interpreter and code)
         [sys.executable, "-c", f"import django; django.setup()\n{code}"],

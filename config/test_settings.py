@@ -21,6 +21,8 @@ os.environ["DB_SSL_CA"] = ""
 # No mail server, whatever the environment: the test runner keeps the emails in memory.
 os.environ["DJANGO_EMAIL_HOST"] = ""
 os.environ["DJANGO_EMAIL_FROM"] = ""
+# config.settings, imported below, must not read the developer's file of real values.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from config.settings import *  # noqa: E402, F403  (must follow the environment)
 

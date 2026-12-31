@@ -1,11 +1,18 @@
 """Django settings. Everything that varies or is secret comes from environment variables."""
 
 import os
+from pathlib import Path
 
 import pymysql
 from django.core.exceptions import ImproperlyConfigured
+from dotenv import load_dotenv
 
 from config.database import is_remote, mysql_database
+
+# .env.example holds real values, by the owner's choice: git ignores it, never add it.
+# Variables already set win, a missing file is not an error, ${...} is not expanded.
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env.example"
+load_dotenv(ENV_FILE, override=False, interpolate=False)
 
 
 def _required(name: str) -> str:
