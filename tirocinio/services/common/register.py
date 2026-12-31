@@ -48,7 +48,10 @@ def _fill(entry: RegisterEntry, day: date, start: time, end: time, activity: str
     """Checks the times against the calendar and the other entries of the day. The rejected ones
     do not count, so they do not overlap."""
     today = timezone.now().astimezone(ITALY).date()
-    entry.minutes = entry_minutes(day, start, end, today)
+    # Set when the company approves, the only way to become active.
+    started = entry.internship.started_at
+    first_day = started.astimezone(ITALY).date() if started else None
+    entry.minutes = entry_minutes(day, start, end, today, first_day)
     others = RegisterEntry.objects.filter(
         internship=entry.internship, date=day, status__in=internships.COUNTED
     ).exclude(pk=entry.pk)

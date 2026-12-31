@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.parse import unquote
 
 from django.core import mail
@@ -19,6 +19,8 @@ from tirocinio.models import (
 )
 
 A_DAY = date(2026, 3, 10)
+# When the internships that have been active started: before every day of the tests.
+STARTED = datetime(2026, 1, 1, 8, tzinfo=UTC)
 
 
 def json_body(body):
@@ -48,6 +50,8 @@ def make_offer(company, **fields):
 
 def make_internship(student, professor, offer, status="ACTIVE", **fields):
     fields.setdefault("required_hours", offer.required_hours)
+    if status in ("ACTIVE", "COMPLETED", "INTERRUPTED"):
+        fields.setdefault("started_at", STARTED)
     return Internship.objects.create(
         student=student, professor=professor, offer=offer, status=status, **fields
     )

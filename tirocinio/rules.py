@@ -38,10 +38,15 @@ def clean_skills(skills: Iterable[str]) -> list[str]:
     return list(unique.values())
 
 
-def entry_minutes(day: date, start: time, end: time, today: date) -> int:
-    """Validate a register entry and return its length. `today` is the Italian local date."""
+def entry_minutes(
+    day: date, start: time, end: time, today: date, first_day: date | None = None
+) -> int:
+    """Validate a register entry and return its length. `today` and `first_day`, the day the
+    internship started, are Italian local dates."""
     if day > today:
         raise RuleViolation("ENTRY_IN_FUTURE")
+    if first_day and day < first_day:
+        raise RuleViolation("ENTRY_BEFORE_START")
     minutes = (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
     if minutes <= 0:
         raise RuleViolation("INVALID_TIME_RANGE")

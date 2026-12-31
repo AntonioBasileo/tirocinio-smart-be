@@ -25,6 +25,7 @@ RULE_ERRORS = {
     "TOO_MANY_SKILLS": (422, "Puoi indicare al massimo 30 skill per tipo"),
     "INVALID_TIME_RANGE": (422, "L'orario di uscita deve essere successivo a quello di ingresso"),
     "ENTRY_IN_FUTURE": (422, "Non puoi registrare giornate future"),
+    "ENTRY_BEFORE_START": (422, "Non puoi registrare giornate precedenti l'inizio del tirocinio"),
     "WRONG_PASSWORD": (422, "La password attuale non è corretta"),
     "COMPANY_REQUIRED": (422, "Scegli l'azienda"),
     "CONFIRMATION_MISMATCH": (422, "L'email di conferma non è quella dello studente"),

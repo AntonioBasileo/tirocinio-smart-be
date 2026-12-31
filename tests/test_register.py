@@ -1,6 +1,6 @@
 """The attendance register, the hours notification and the feedback (contract §8-§10)."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from tests.support import frozen_at
 from tests.world import WorldTestCase, entry_body, make_entry
@@ -229,6 +229,176 @@ class ApprovalTests(RegisterTestCase):
         ):
             with self.subTest(body=body):
                 self.refused(self.delegate, "POST", path, 422, "VALIDATION_ERROR", body)
+
+
+class RegisterRuleTests(RegisterTestCase):
+    def test_no_overlap_with_an_approved_entry_but_with_a_rejected_one(self):
+        approved, rejected = self.add("09:00", "11:00"), self.add("12:00", "13:00")
+        self.approve(approved)
+        self.reject(rejected)
+        body = entry_body("10:00", "10:30")
+        self.refused(self.student, "POST", self.entries, 409, "ENTRY_OVERLAP", body)
+        self.add("12:00", "13:00")
+        # The rejected one cannot be corrected onto hours taken meanwhile.
+        path = f"{self.entries}/{rejected['id']}"
+        body = entry_body("12:30", "14:00")
+        self.refused(self.student, "PUT", path, 409, "ENTRY_OVERLAP", body)
+        self.assertEqual(self.current(rejected)["status"], "REJECTED")
+
+    def test_a_rejected_entry_can_be_deleted(self):
+        entry = self.add()
+        self.reject(entry)
+        self.ok(self.student, "DELETE", f"{self.entries}/{entry['id']}", status=204)
+        self.assertFalse(RegisterEntry.objects.exists())
+
+    def test_a_rejection_needs_a_reason(self):
+        entry = self.add()
+        path = f"{self.entries}/{entry['id']}/reject"
+        for body in ({"version": 1}, {"version": 1, "reason": "  "}):
+            with self.subTest(body=body):
+                self.refused(self.delegate, "POST", path, 422, "VALIDATION_ERROR", body)
+        self.assertEqual(self.current(entry)["status"], "PENDING")
+
+    def test_one_entry_of_another_register_and_nothing_is_approved(self):
+        entry = self.add()
+        other = make_entry(self.internship("ACTIVE", self.other_student, self.other_professor))
+        seen = [{"id": i, "version": 1} for i in (entry["id"], str(other.id))]
+        self.refused(
+            self.delegate,
+            "POST",
+            self.base + "/approvals",
+            409,
+            "ENTRY_CHANGED",
+            {"entries": seen},
+        )
+        self.assertEqual(set(RegisterEntry.objects.values_list("status", flat=True)), {"PENDING"})
+
+    def test_who_cannot_write_or_read(self):
+        entry = self.add()
+        path = f"{self.entries}/{entry['id']}"
+        for user, status, code in (
+            (self.admin, 403, "FORBIDDEN"),
+            (self.delegate, 403, "FORBIDDEN"),
+            (self.other_student, 404, "NOT_FOUND"),
+            (self.other_professor, 404, "NOT_FOUND"),
+        ):
+            with self.subTest(user=user.email):
+                body = entry_body("15:00", "16:00")
+                self.refused(user, "POST", self.entries, status, code, body)
+                self.refused(user, "PUT", path, status, code, body)
+                self.refused(user, "DELETE", path, status, code)
+        for user in (self.student, self.professor, self.admin, self.other_delegate):
+            with self.subTest(approver=user.email):
+                seen = {"entries": [{"id": entry["id"], "version": 1}]}
+                status = 404 if user == self.other_delegate else 403
+                response = self.call(user, "POST", self.base + "/approvals", seen)
+                self.assertEqual(response.status_code, status, response.content)
+        self.refused(self.admin, "GET", self.base, 403, "FORBIDDEN")
+        self.assertEqual(self.current(entry)["version"], 1)
+
+
+class StartDayTests(RegisterTestCase):
+    """Entries only from the day the internship became active, as dated in Italy."""
+
+    NOW = datetime(2026, 3, 20, 12, tzinfo=UTC)
+
+    def setUp(self):
+        super().setUp()
+        self.start_at(datetime(2026, 3, 10, 8, tzinfo=UTC))
+
+    def start_at(self, instant):
+        Internship.objects.filter(pk=self.active.pk).update(started_at=instant)
+
+    def written(self):
+        return (
+            list(RegisterEntry.objects.order_by("pk").values()),
+            list(Notification.objects.order_by("pk").values()),
+        )
+
+    def assert_too_early(self, user, method, path, day, start="09:00", end="11:00"):
+        before = self.written()
+        body = entry_body(start, end, day=day)
+        self.refused(user, method, path, 422, "ENTRY_BEFORE_START", body)
+        self.assertEqual(self.written(), before)
+
+    def test_adding_and_changing(self):
+        first, today = date(2026, 3, 10), self.NOW.date()
+        with frozen_at(self.NOW):
+            for user, hours in ((self.student, "09"), (self.professor, "14")):
+                start, end = f"{hours}:00", f"{hours}:30"
+                with self.subTest(role=user.role):
+                    before = date(2026, 3, 9)
+                    self.assert_too_early(user, "POST", self.entries, before, start, end)
+                    entry = self.add(start, end, user, day=first)
+                    self.add(start, end, user, day=today)
+                    path = f"{self.entries}/{entry['id']}"
+                    self.assert_too_early(user, "PUT", path, before, start, end)
+                    for day in (date(2026, 3, 11), first):
+                        self.ok(user, "PUT", path, entry_body(start, end, day=day))
+
+    def test_it_would_have_reached_the_hours(self):
+        """A refused entry does not count, and does not notify."""
+        with frozen_at(self.NOW):
+            self.assert_too_early(
+                self.student, "POST", self.entries, date(2026, 3, 9), "09:00", "18:00"
+            )
+        self.assertFalse(Notification.objects.exists())
+
+    def test_the_first_day_is_the_italian_one(self):
+        for started, first in (
+            (datetime(2026, 3, 9, 23, 30, tzinfo=UTC), date(2026, 3, 10)),  # Winter time.
+            (datetime(2026, 3, 10, 22, 30, tzinfo=UTC), date(2026, 3, 10)),  # 23:30 in Italy.
+            (datetime(2026, 6, 30, 22, 30, tzinfo=UTC), date(2026, 7, 1)),  # Summer time.
+            (datetime(2026, 6, 30, 21, 30, tzinfo=UTC), date(2026, 6, 30)),
+        ):
+            now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+            self.start_at(started)
+            RegisterEntry.objects.all().delete()
+            self._bearers.clear()
+            with self.subTest(started=started), frozen_at(now):
+                before = first - timedelta(days=1)
+                self.assert_too_early(self.student, "POST", self.entries, before)
+                self.add(day=first)
+
+    def test_an_entry_from_before_the_start(self):
+        """Already there: it cannot be changed where it is; the rest works as before."""
+        old = make_entry(self.active, 9, 13, day=date(2026, 3, 9))
+        other = make_entry(self.active, 14, 15, day=date(2026, 3, 9))
+        path = f"{self.entries}/{old.id}"
+        with frozen_at(self.NOW):
+            for user in (self.student, self.professor):
+                self.assert_too_early(user, "PUT", path, old.date, "09:00", "12:00")
+            self.ok(self.student, "DELETE", f"{self.entries}/{other.id}", status=204)
+            self.approve({"id": str(old.id), "version": 1})
+            self.final(240)
+
+    def test_moving_an_old_entry_after_the_start(self):
+        old = make_entry(self.active, day=date(2026, 3, 9))
+        with frozen_at(self.NOW):
+            body = entry_body(day=date(2026, 3, 10))
+            self.ok(self.student, "PUT", f"{self.entries}/{old.id}", body)
+
+    def test_an_internship_not_active_answers_first(self):
+        Internship.objects.filter(pk=self.active.pk).update(status="INTERRUPTED")
+        body = entry_body(day=date(2026, 3, 9))
+        with frozen_at(self.NOW):
+            self.refused(self.student, "POST", self.entries, 409, "INTERNSHIP_NOT_ACTIVE", body)
+
+    def test_the_real_approval_and_a_new_internship_after_an_interruption(self):
+        Internship.objects.all().delete()
+        for started in (self.NOW - timedelta(days=5), self.NOW):
+            self._bearers.clear()
+            with self.subTest(started=started), frozen_at(started):
+                body = {"offerId": str(self.offer.id)}
+                made = self.ok(self.student, "POST", "/api/internships", body, 201)
+                path = f"/api/internships/{made['id']}"
+                self.ok(self.professor, "POST", path + "/approve")
+                self.ok(self.delegate, "POST", path + "/approve")
+                self.entries = path + "/register/entries"
+                before = started.date() - timedelta(days=1)
+                self.assert_too_early(self.student, "POST", self.entries, before)
+                self.add(day=started.date())
+                self.ok(self.admin, "POST", path + "/interrupt", {"reason": "x"})
 
 
 class FinalApprovalTests(RegisterTestCase):

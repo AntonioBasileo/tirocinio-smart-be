@@ -72,6 +72,23 @@ class RegisterRuleTests(SimpleTestCase):
     def test_minutes_of_a_valid_entry(self):
         self.assertEqual(entry_minutes(TODAY, time(9, 15), time(13, 0), TODAY), 225)
 
+    def test_from_the_first_day_of_the_internship(self):
+        first = date(2026, 12, 10)
+        for day in (first, TODAY):
+            self.assertEqual(entry_minutes(day, time(9), time(10), TODAY, first), 60)
+        with self.assertRaises(RuleViolation) as caught:
+            entry_minutes(date(2026, 12, 9), time(9), time(10), TODAY, first)
+        self.assertEqual(caught.exception.code, "ENTRY_BEFORE_START")
+
+    def test_without_a_first_day_any_past_day(self):
+        for extra in ((), (None,)):
+            self.assertEqual(entry_minutes(date(2000, 1, 1), time(9), time(10), TODAY, *extra), 60)
+
+    def test_the_future_is_refused_first(self):
+        with self.assertRaises(RuleViolation) as caught:
+            entry_minutes(date(2026, 12, 31), time(9), time(10), TODAY, date(2027, 1, 2))
+        self.assertEqual(caught.exception.code, "ENTRY_IN_FUTURE")
+
     def test_future_date(self):
         self.assert_violation("ENTRY_IN_FUTURE", date(2026, 12, 31), time(9), time(10))
 
