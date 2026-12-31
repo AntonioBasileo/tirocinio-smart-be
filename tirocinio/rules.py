@@ -1,0 +1,62 @@
+"""Domain rules of the API contract that do not depend on the framework."""
+
+from collections.abc import Iterable
+from datetime import date, time
+
+STUDENT_EMAIL_DOMAIN = "studenti.unisa.it"
+MAX_SKILLS = 30
+MAX_SKILL_LENGTH = 50
+
+
+class RuleViolation(Exception):
+    """A broken rule, identified by the error code sent to the client. `field` names the property
+    of the request at fault, when there is one."""
+
+    def __init__(self, code: str, field: str | None = None, field_code: str | None = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.field = field
+        self.field_code = field_code or "VALUE_ERROR"
+
+
+def is_student_email(email: str) -> bool:
+    local, separator, domain = email.partition("@")
+    return bool(local and separator) and domain.lower() == STUDENT_EMAIL_DOMAIN
+
+
+def clean_skills(skills: Iterable[str]) -> list[str]:
+    """Trim, drop blanks and case-insensitive duplicates, then enforce the limits."""
+    unique: dict[str, str] = {}
+    for skill in (s.strip() for s in skills):
+        if not skill:
+            continue
+        if len(skill) > MAX_SKILL_LENGTH:
+            raise RuleViolation("SKILL_TOO_LONG")
+        unique.setdefault(skill.casefold(), skill)
+    if len(unique) > MAX_SKILLS:
+        raise RuleViolation("TOO_MANY_SKILLS")
+    return list(unique.values())
+
+
+def entry_minutes(day: date, start: time, end: time, today: date) -> int:
+    """Validate a register entry and return its length. `today` is the Italian local date."""
+    if day > today:
+        raise RuleViolation("ENTRY_IN_FUTURE")
+    minutes = (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
+    if minutes <= 0:
+        raise RuleViolation("INVALID_TIME_RANGE")
+    return minutes
+
+
+def overlaps(start: time, end: time, other_start: time, other_end: time) -> bool:
+    """Whether two ranges of the same day overlap; touching ends are allowed."""
+    return start < other_end and other_start < end
+
+
+def is_register_approvable(
+    entry_statuses: Iterable[str], approved_minutes: int, required_minutes: int
+) -> bool:
+    return (
+        all(status == "APPROVED" for status in entry_statuses)
+        and approved_minutes >= required_minutes
+    )

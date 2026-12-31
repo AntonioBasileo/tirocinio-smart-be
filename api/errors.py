@@ -1,0 +1,93 @@
+"""Errors as application/problem+json (RFC 9457), in the shape the front end expects.
+
+`code` is what the front end reads; `detail` is shown to the user for codes it does not know, so it
+is always written for them.
+"""
+
+from fastapi.responses import JSONResponse
+
+# Code and detail of the errors raised by the framework.
+HTTP_ERRORS = {
+    400: ("BAD_REQUEST", "Richiesta non valida"),
+    401: ("UNAUTHENTICATED", "Accedi per continuare"),
+    403: ("FORBIDDEN", "Non hai i permessi per questa operazione"),
+    404: ("NOT_FOUND", "Elemento non trovato"),
+    405: ("METHOD_NOT_ALLOWED", "Operazione non ammessa"),
+    413: ("PAYLOAD_TOO_LARGE", "La richiesta è troppo grande"),
+    415: ("UNSUPPORTED_MEDIA_TYPE", "Formato della richiesta non ammesso"),
+    500: ("INTERNAL_ERROR", "Si è verificato un errore. Riprova più tardi."),
+}
+
+
+# Status and detail of the broken domain rules (tirocinio.rules.RuleViolation).
+RULE_ERRORS = {
+    "SKILL_TOO_LONG": (422, "Ogni skill può avere al massimo 50 caratteri"),
+    "TOO_MANY_SKILLS": (422, "Puoi indicare al massimo 30 skill per tipo"),
+    "INVALID_TIME_RANGE": (422, "L'orario di uscita deve essere successivo a quello di ingresso"),
+    "ENTRY_IN_FUTURE": (422, "Non puoi registrare giornate future"),
+    "WRONG_PASSWORD": (422, "La password attuale non è corretta"),
+    "COMPANY_REQUIRED": (422, "Scegli l'azienda"),
+    "CONFIRMATION_MISMATCH": (422, "L'email di conferma non è quella dello studente"),
+    "VALIDATION_ERROR": (422, "Dati non validi"),
+    "FORBIDDEN": (403, "Non hai i permessi per questa operazione"),
+    "ENTRY_OVERLAP": (409, "La voce si sovrappone a un'altra dello stesso giorno"),
+    "ENTRY_LOCKED": (409, "La voce è stata approvata e non si può più modificare"),
+    "ENTRY_CHANGED": (409, "La giornata è cambiata nel frattempo"),
+    "REGISTER_CHANGED": (409, "Il registro è cambiato nel frattempo"),
+    "REGISTER_NOT_APPROVABLE": (409, "Il registro non si può ancora approvare"),
+    "INTERNSHIP_NOT_ACTIVE": (409, "Il tirocinio non è attivo"),
+    "INTERNSHIP_STATE_INVALID": (409, "La richiesta è cambiata nel frattempo"),
+    "INTERNSHIP_ALREADY_OPEN": (409, "Hai già un tirocinio in corso o in attesa"),
+    "PROFESSOR_REQUIRED": (409, "Prima scegli il professore nel tuo profilo"),
+    "PROFESSOR_LOCKED": (409, "Non puoi cambiare professore con un tirocinio aperto"),
+    "OFFER_NOT_AVAILABLE": (409, "L'offerta non è più disponibile"),
+    "DEGREE_LEVEL_MISMATCH": (409, "L'offerta è riservata a un altro livello di laurea"),
+    "AGREEMENT_INACTIVE": (409, "La convenzione con l'azienda è disattivata"),
+    "EMAIL_ALREADY_USED": (409, "Esiste già un utente con questa email"),
+    "VAT_NUMBER_ALREADY_USED": (409, "Esiste già un'azienda con questa partita IVA"),
+    "STUDENT_NUMBER_TAKEN": (409, "La matricola è già in uso: contatta l'amministratore"),
+    "INVITATION_ALREADY_ACCEPTED": (409, "L'invito è già stato accettato"),
+    "USER_DEACTIVATED": (409, "L'utente è disattivato"),
+    "USER_NOT_DEACTIVATED": (409, "L'utente non è disattivato"),
+    "CANNOT_DEACTIVATE_SELF": (409, "Non puoi disattivare il tuo account"),
+    "DELEGATE_CANNOT_BE_DEACTIVATED": (
+        409,
+        "Il delegato in carica non si disattiva: sostituiscilo",
+    ),
+    "DELEGATE_REPLACED": (409, "Il delegato dell'azienda è stato sostituito"),
+    "STUDENT_MUST_BE_ERASED": (409, "Uno studente si elimina, non si disattiva"),
+    "NOT_A_STUDENT": (409, "L'utente non è uno studente"),
+    "STUDENT_HAS_ACTIVE_INTERNSHIP": (409, "Lo studente ha un tirocinio in corso"),
+    "REPLACEMENT_PROFESSOR_REQUIRED": (409, "Scegli il professore che subentra"),
+}
+
+
+class ApiError(Exception):
+    def __init__(
+        self, status: int, code: str, detail: str, headers: dict[str, str] | None = None
+    ) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.detail = detail
+        self.headers = headers
+
+
+def problem(
+    status: int,
+    code: str,
+    detail: str,
+    errors: list[dict[str, str]] | None = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    body: dict[str, object] = {"status": status, "code": code, "detail": detail}
+    if errors:
+        body["errors"] = errors
+    return JSONResponse(
+        body, status_code=status, headers=headers, media_type="application/problem+json"
+    )
+
+
+def http_problem(status: int, headers: dict[str, str] | None = None) -> JSONResponse:
+    code, detail = HTTP_ERRORS.get(status, ("HTTP_ERROR", "Richiesta non riuscita"))
+    return problem(status, code, detail, headers=headers)

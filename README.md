@@ -1,1 +1,250 @@
 # tirocinio-smart-be
+
+Back end di Tirocinio Smart: Python 3.14, Django 5.2 (ORM, utenti, migrazioni, server OAuth2), FastAPI
+(API REST sotto `/api`).
+Database: solo MySQL. Il contratto con il front end sta nel repository `tirocinio-smart-fe`.
+
+Sono sviluppati tutti gli endpoint del contratto, compresi disattivazione ed eliminazione degli utenti,
+correzione della matricola, interruzione di un tirocinio e sostituzione del delegato. L'IA manca: i due endpoint `recommendations` rispondono sempre
+`UNAVAILABLE`.
+
+## Come funziona
+
+Quattro ruoli, ciascuno con i propri endpoint:
+
+- **Studente:** si registra con l'email `@studenti.unisa.it`, sceglie il professore, chiede un tirocinio su
+  un'offerta e compila il registro delle presenze.
+- **Professore:** segue gli studenti che lo hanno scelto, propone offerte, approva richieste e registro.
+- **Delegato dell'azienda:** gestisce le offerte, approva richieste e giornate, lascia un feedback.
+- **Admin:** invita professori e admin, inserisce le aziende, gestisce utenti, convenzioni e ore
+  predefinite, interrompe tirocini e legge il registro delle proprie azioni.
+
+Un tirocinio passa da `PENDING_PROFESSOR` a `PENDING_COMPANY`, `ACTIVE` e `COMPLETED`; può finire `REJECTED`,
+`CANCELLED` o `INTERRUPTED`. Diventa `COMPLETED` quando il professore approva il registro, a monte ore
+raggiunto.
+
+L'elenco degli endpoint è nei file di `api/routes/`; con `DJANGO_DEBUG=true` lo schema completo, con corpi e
+risposte, è in `GET /api/openapi.json`.
+
+### Accesso
+
+OAuth2 authorization code con PKCE (`S256`), un solo client pubblico `tirocinio-smart-fe`, scope `api`.
+
+1. `POST /api/auth/login` con `{ email, password }` crea il cookie di accesso.
+2. `GET /api/oauth/authorize` usa il cookie e rimanda al `redirect_uri` con il codice; senza cookie rimanda
+   alla pagina `/accedi` del front end.
+3. `POST /api/oauth/token` scambia il codice (e poi il refresh token) con un access token.
+4. Ogni richiesta porta `Authorization: Bearer <token>`, salvo quelle pubbliche (accesso, registrazione,
+   inviti, recupero password).
+
+Il codice dura 60 secondi, l'access token 10 minuti; il refresh token cambia a ogni uso. Tutto finisce 8 ore
+dopo la password. `POST /api/auth/logout` chiude tutti i dispositivi.
+
+Registrazione, inviti e recupero password mandano un link a una pagina del front end
+(`/verifica-email`, `/invito`, `/reimposta-password`) con il token dopo `#token=`.
+
+### Risposte
+
+I corpi sono JSON in camelCase e non ammettono proprietà in più. Gli elenchi paginati accettano `page`,
+`size` (massimo 100) e, quasi tutti, `q` e `sort`. Gli errori sono `application/problem+json`
+(`{ status, code, detail, errors? }`), con i codici in `api/errors.py`; `token` e `revoke_token` usano il
+formato OAuth2. Si controlla prima il ruolo (403), poi la proprietà: ciò che non si può vedere risponde 404.
+
+## Struttura
+
+| Cartella | Contenuto |
+| --- | --- |
+| `config/` | impostazioni, database, punto di ingresso ASGI |
+| `tirocinio/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), comandi |
+| `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (interceptor), `routing.py` (base dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
+
+## Installazione
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install --only-binary :all: --no-deps -r requirements-dev.txt
+```
+
+## Configurazione
+
+Solo variabili d'ambiente. Il repository non contiene un file di esempio: in locale creare `.env` nella
+cartella del progetto (git lo ignora) con questo contenuto, da compilare. Nessun valore va nel repository.
+
+```sh
+DJANGO_SECRET_KEY=''          # obbligatoria, vedi sotto
+DJANGO_DEBUG='true'           # solo in locale
+DB_HOST='localhost'
+DB_PORT='3306'
+DB_NAME=''                    # obbligatoria
+DB_USER=''                    # obbligatoria
+DB_PASSWORD=''                # obbligatoria
+```
+
+La chiave segreta si genera così, e si incolla tra gli apici di `DJANGO_SECRET_KEY`:
+
+```sh
+python3 -c 'import secrets; print(secrets.token_urlsafe(50))'
+```
+
+Il file non viene letto da solo. Va caricato in ogni nuovo terminale:
+
+```sh
+chmod 600 .env
+set -a; . ./.env; set +a
+```
+
+Le altre variabili sono facoltative:
+
+| Variabile | Valore predefinito | Note |
+| --- | --- | --- |
+| `DJANGO_DEBUG` | `false` | |
+| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | separati da virgole; senza jolly fuori dallo sviluppo |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | vuoto | solo se l'origine del browser è diversa dall'host ricevuto |
+| `DJANGO_FRONTEND_URL` | `http://localhost:4200` con debug, altrimenti `https://` e il primo host | indirizzo del front end visto dal browser |
+| `DJANGO_EMAIL_HOST` | vuoto | server SMTP, vedi [Email](#email) |
+| `DJANGO_EMAIL_PORT` | `587` | |
+| `DJANGO_EMAIL_USER`, `DJANGO_EMAIL_PASSWORD` | vuoti | credenziali SMTP |
+| `DJANGO_EMAIL_USE_TLS` | `true` | |
+| `DJANGO_EMAIL_FROM` | `no-reply@localhost` | mittente |
+
+### Database
+
+| Variabile | Valore predefinito | Note |
+| --- | --- | --- |
+| `DB_HOST` | `localhost` | |
+| `DB_PORT` | `3306` | |
+| `DB_NAME` | nessuno | obbligatoria |
+| `DB_USER` | nessuno | obbligatoria |
+| `DB_PASSWORD` | nessuno | obbligatoria; tra apici singoli se contiene spazi o simboli |
+| `DB_SSL_CA` | nessuno | certificato della CA, obbligatorio se il database è su un'altra macchina |
+
+Il file `.env` è letto dalla shell con `set -a; . ./.env; set +a`: tra apici singoli spazi e simboli
+restano invariati. Un apice singolo dentro il valore si scrive `'\''` (per esempio `'it'\''s'`). Senza
+nome, utente o password il server non parte e dice quale variabile manca, senza mostrare valori.
+
+In sviluppo su `http://localhost` serve `DJANGO_DEBUG=true`: senza, i cookie sono `Secure` e i redirect URI
+devono essere `https`.
+
+### Preparare MySQL
+
+Serve MySQL **8.0.16 o successivo**: con versioni precedenti Django parte, ma MySQL ignora i vincoli
+`CHECK`. Un amministratore del server crea database e utente (nomi di esempio):
+
+```sql
+CREATE DATABASE tirocinio_smart CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE USER 'tirocinio_smart_usr'@'localhost' IDENTIFIED BY '...';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
+  ON tirocinio_smart.* TO 'tirocinio_smart_usr'@'localhost';
+```
+
+- La collazione `utf8mb4_0900_ai_ci` non distingue maiuscole e accenti: vale per ricerche, email e
+  matricole uniche. Le tabelle prendono quella del database.
+- `DB_HOST=localhost` con PyMySQL è una connessione TCP o socket secondo il server: l'host nel `GRANT` deve
+  corrispondere a quello da cui il server vede arrivare il client (`localhost` o `127.0.0.1`).
+- `CREATE`, `ALTER`, `INDEX`, `DROP` e `REFERENCES` servono solo a `migrate`: in produzione si possono
+  riservare a un secondo utente.
+- Le date sono salvate in UTC.
+
+La migrazione iniziale non è mai stata applicata a un MySQL: l'SQL è stato solo generato senza connessione.
+Dopo `migrate` controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
+
+## Avvio
+
+`migrate` e gli altri comandi scrivono nel database configurato: controllare le variabili prima.
+
+```sh
+.venv/bin/python manage.py migrate
+.venv/bin/python manage.py createsuperuser   # primo amministratore
+.venv/bin/python manage.py create_frontend_client http://localhost:4200/auth/callback
+.venv/bin/uvicorn config.asgi:app --port 8080
+```
+
+`createsuperuser` chiede email, nome, cognome e password. `create_frontend_client` registra il client
+OAuth2 con l'indirizzo di ritorno del front end: senza, l'accesso non funziona.
+
+Il front end chiama il back end dalla stessa origine, senza CORS: in locale il proxy di Angular inoltra
+`/api` a `http://localhost:8080`, **senza** `changeOrigin: true`, che farebbe fallire il controllo di
+`Origin`.
+
+## Standard delle API
+
+Django possiede i dati (modello, migrazioni, utenti e password); tutto l'HTTP è di FastAPI. Non ci sono
+viste, URLconf né middleware di Django.
+
+- `api/routes/`, `api/schemas/`, `tirocinio/models/`, `tirocinio/services/` e `tirocinio/validators/` hanno
+  gli stessi cinque file: `student.py`, `admin.py`, `company.py` (delegato dell'azienda), `professor.py` e
+  `common.py` (nei servizi `common` è una cartella, vedi sotto). Ciò che riguarda un solo ruolo sta nel suo
+  file; ciò che è usato da più ruoli, o è pubblico, sta in `common.py`, senza duplicati. Un endpoint con
+  regole diverse per ruolo resta intero in `common.py`. Nessun file di ruolo importa quello di un altro
+  ruolo, e `common.py` non importa i file di ruolo (in `api/routes/common.py` fanno eccezione i servizi
+  degli endpoint pubblici dello studente).
+- In `tirocinio/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
+  visibilità, pagine), `accounts.py` (accessi e password), `invitations.py`, `catalog.py` (offerte),
+  `internships.py` e `register.py` (registro, notifiche, feedback). Si importa il modulo che serve:
+  `__init__.py` non riespone nulla. `audit.py` scrive il registro delle azioni.
+- I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
+  li cerca lì.
+- Gli endpoint sono funzioni `def` (non `async`): `DatabaseRoute` chiude la connessione nello stesso
+  thread. Il router di un file di ruolo nasce da `protected_router(require_role(...))`, quindi un endpoint
+  aggiunto lì è già protetto. In `common.py` si usa `router` (con la dipendenza del ruolo sul singolo
+  endpoint), o `public` solo per ciò che `AuthMiddleware` lascia passare senza token. Un router nuovo si
+  aggiunge a `ROUTERS` in `api/routes/__init__.py`.
+- Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio/services/`, con le loro
+  transazioni. Prima il ruolo (dipendenza del router), poi il filtro di proprietà nella query: ciò che non
+  si può vedere risponde 404. Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le
+  righe, perché nel frattempo può essere stato revocato.
+- Ogni azione dell'amministratore che cambia utenti, aziende, tirocini o ore si registra con `record` di
+  `tirocinio/services/common/audit.py`, nella stessa transazione (anche le offerte, se agisce l'admin). Nel registro non vanno token, link, motivi,
+  matricole né dati di studenti eliminati.
+- Le righe si bloccano sempre in quest'ordine: utenti, azienda, offerta, profilo dello studente, tirocinio.
+  Fanno eccezione le scritture del delegato e la sua sostituzione: prima l'azienda, poi il delegato.
+- Le regole violate sono `RuleViolation`; stato e testo di ogni codice stanno in `api/errors.py`.
+- Richieste e risposte in `api/schemas/`: `Input` (proprietà in più rifiutate) e `Output`, camelCase sul
+  filo; testi obbligatori con `_text` e facoltativi con `_optional_text`. Le risposte si compongono in
+  `api/presenters.py`.
+- `api/auth.py::AuthMiddleware` è l'interceptor: ogni richiesta vuole un access token, salvo quelle in
+  `PUBLIC`. Un endpoint nuovo è quindi protetto.
+- Errori sempre `application/problem+json` (`api/errors.py`), salvo il formato OAuth2 di `token` e
+  `revoke_token`. Le eccezioni di dominio si traducono in `api/main.py`.
+- Per OAuth2 si usano validatore e backend di django-oauth-toolkit, non le sue viste
+  (`tirocinio/oauth.py`).
+
+L'accesso è limitato a 5 tentativi ogni 15 minuti per indirizzo (per IPv6 la rete /64) e account, e a 50
+per indirizzo; dopo 11 tentativi falliti su un account da qualsiasi indirizzo, dal dodicesimo ogni
+verifica viene rallentata, fino a 5 secondi, senza bloccarlo. I contatori stanno nel database.
+
+## Email
+
+Servono per registrazione, inviti e recupero password. Con `DJANGO_EMAIL_HOST` si usa quel server SMTP (variabili in
+[Configurazione](#configurazione)); senza,
+con `DJANGO_DEBUG=true` le email sono stampate in console, altrimenti **vengono scartate** e il server lo
+segnala all'avvio.
+
+## Test
+
+```sh
+.venv/bin/python manage.py test tests --settings=config.test_settings
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+```
+
+I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*`. Con gli stessi
+`--settings=config.test_settings` si generano le migrazioni (`makemigrations`) senza toccare MySQL.
+
+## Prima della produzione
+
+- Decidere per quanto conservare il registro delle azioni dell'admin: oggi non ha scadenza e contiene email
+  dello staff, dei delegati e degli studenti (queste fino alla loro eliminazione).
+- Impostare `DJANGO_FRONTEND_URL` (link nelle email ed emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
+  `DJANGO_DEBUG` spento il server non si avvia se l'URL non è `https`, se gli host contengono jolly (`*` o
+  un punto iniziale) o se `DJANGO_CSRF_TRUSTED_ORIGINS` contiene origini non `https` o jolly.
+- Il limite ai tentativi dipende dall'indirizzo del client. Il proxy deve **sovrascrivere**
+  `X-Forwarded-For`, non accodarlo, e se è su un'altra macchina va indicato con
+  `uvicorn --forwarded-allow-ips`. **Senza proxy** avviare con `--no-proxy-headers`, o un client locale può
+  dichiarare l'indirizzo che vuole.
+- Il proxy deve **conservare `Host`** e **sovrascrivere `X-Forwarded-Proto`** con lo schema usato dal
+  client, senza inoltrare quello ricevuto; altrimenti l'origine del front end va in
+  `DJANGO_CSRF_TRUSTED_ORIGINS`.
+- `FORWARDED_ALLOW_IPS` (o `--forwarded-allow-ips`) elenca solo gli indirizzi del proxy: **mai `*`**.
+- TLS, HSTS, redirect a HTTPS e la CSP delle pagine sono a carico del proxy o di chi serve Angular.
+- La cifratura verso il database remoto richiede `DB_SSL_CA`; non è stata provata con un server reale.
+- Pianificare `manage.py cleartokens` per eliminare i token scaduti.
