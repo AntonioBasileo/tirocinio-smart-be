@@ -128,7 +128,7 @@ class RecommendationsTests(OAuthTestCase):
 
     def test_a_deactivated_professor_is_out(self):
         headers = self.bearer(self.professor)
-        User.objects.filter(pk=self.professor.pk).update(status=User.Status.INVITED)
+        User.objects.filter(pk=self.professor.pk).update(status=User.Status.DISABLED)
         self.assertEqual(self.get(of_student(self.student.id), headers).status_code, 401)
 
     def test_read_only(self):

@@ -1,6 +1,7 @@
 """The FastAPI application: middleware, routers and error handlers."""
 
 import logging
+from typing import Any
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -12,8 +13,9 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from tirocinio.models import Role
 from tirocinio.rules import RuleViolation
-from tirocinio.services.common.accounts import InvalidToken, TooManyAttempts, WeakPassword
+from tirocinio.services.common.accounts import TooManyAttempts, WeakPassword
 
 from .auth import PUBLIC, AuthMiddleware
 from .errors import RULE_ERRORS, ApiError, http_problem, problem
@@ -107,6 +109,23 @@ class BodySizeMiddleware:
         await self.app(scope, limited_receive, send)
 
 
+def _field_of(error: dict[str, Any]) -> str:
+    # For a body that is not JSON, the location is a position: no field.
+    if error["type"] == "json_invalid":
+        return ""
+    # The role chooses the shape of a new user: missing or unknown.
+    if error["type"].startswith("union_tag"):
+        return "role"
+    where, *path = error["loc"]
+    # A repeated query parameter is named without the position of the value.
+    if where == "query":
+        path = path[:1]
+    # The errors of a shape chosen by the role start with it.
+    elif path and path[0] in Role.values:
+        path = path[1:]
+    return ".".join(str(part) for part in path)
+
+
 def _register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     def api_error(_request: Request, error: ApiError) -> JSONResponse:
@@ -121,10 +140,6 @@ def _register_error_handlers(app: FastAPI) -> None:
         status, detail = RULE_ERRORS.get(error.code, (422, "Dati non validi"))
         errors = [{"field": error.field, "code": error.field_code}] if error.field else None
         return problem(status, error.code, detail, errors=errors)
-
-    @app.exception_handler(InvalidToken)
-    def invalid_token(_request: Request, _error: InvalidToken) -> JSONResponse:
-        return problem(422, "TOKEN_INVALID", "Il link non è valido o è scaduto")
 
     @app.exception_handler(WeakPassword)
     def weak_password(_request: Request, error: WeakPassword) -> JSONResponse:
@@ -144,18 +159,7 @@ def _register_error_handlers(app: FastAPI) -> None:
     def invalid_request(_request: Request, error: RequestValidationError) -> JSONResponse:
         # Only field names and error types: the received values may be passwords or tokens.
         errors = [
-            {
-                # For a body that is not JSON, the location is a position: no field.
-                "field": ""
-                if item["type"] == "json_invalid"
-                # A repeated query parameter is named without the position of the value.
-                else ".".join(
-                    str(part)
-                    for part in (item["loc"][1:2] if item["loc"][0] == "query" else item["loc"][1:])
-                ),
-                "code": item["type"].upper(),
-            }
-            for item in error.errors()
+            {"field": _field_of(item), "code": item["type"].upper()} for item in error.errors()
         ]
         return problem(422, "VALIDATION_ERROR", "Dati non validi", errors=errors)
 

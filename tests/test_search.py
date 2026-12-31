@@ -24,7 +24,6 @@ class ProfessorListTests(WorldTestCase):
                 )
 
     def test_only_active_professors(self):
-        make_user("inv@unisa.it", Role.PROFESSOR, status="INVITED")
         make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
         for user in (self.admin, self.student):
             found = self.ok(user, "GET", "/api/professors")

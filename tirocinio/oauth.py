@@ -192,7 +192,7 @@ def _purge_ended() -> None:
 
 def _is_current(user: User, login: CodeLogin | RefreshFamily | None) -> bool:
     return bool(
-        user.is_active
+        user.can_sign_in
         and login
         and login.session_epoch == user.session_epoch
         and seconds_left(login.authenticated_at)
@@ -248,7 +248,7 @@ class Validator(OAuth2Validator):
             # Locked and checked again: a sign-out may have happened since the validation.
             user = User.objects.select_for_update().get(pk=request.user.pk)
             left = seconds_left(request.authenticated_at)
-            if not (user.is_active and user.session_epoch == request.session_epoch and left):
+            if not (user.can_sign_in and user.session_epoch == request.session_epoch and left):
                 raise InvalidGrantError(request=request)
             # No access token outlives the sign-in: the response carries the shortened duration.
             token["expires_in"] = min(token["expires_in"], left)

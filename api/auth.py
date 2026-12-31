@@ -17,34 +17,26 @@ from .errors import http_problem, problem
 
 LOGIN_PATH = "/api/auth/login"
 LOGOUT_PATH = "/api/auth/logout"
-RESET_REQUEST_PATH = "/api/auth/password-reset/request"
-RESET_CONFIRM_PATH = "/api/auth/password-reset/confirm"
 AUTHORIZE_PATH = "/api/oauth/authorize"
 TOKEN_PATH = "/api/oauth/token"  # noqa: S105
 REVOKE_PATH = "/api/oauth/revoke_token"
-REGISTER_PATH = "/api/auth/register"
-VERIFY_EMAIL_PATH = "/api/auth/verify-email"
-INVITATION_LOOKUP_PATH = "/api/invitations/lookup"
-INVITATION_ACCEPT_PATH = "/api/invitations/accept"
+FIRST_PASSWORD_PATH = "/api/auth/first-password"  # noqa: S105
 
 # Any other request needs a token, even for a path that does not exist.
 PUBLIC = frozenset(
     {
         ("POST", LOGIN_PATH),
         ("POST", LOGOUT_PATH),
-        ("POST", RESET_REQUEST_PATH),
-        ("POST", RESET_CONFIRM_PATH),
         ("GET", AUTHORIZE_PATH),
         ("POST", TOKEN_PATH),
         ("POST", REVOKE_PATH),
-        ("POST", REGISTER_PATH),
-        ("POST", VERIFY_EMAIL_PATH),
-        ("POST", INVITATION_LOOKUP_PATH),
-        ("POST", INVITATION_ACCEPT_PATH),
+        ("POST", FIRST_PASSWORD_PATH),
     }
 )
 # They act on the sign-in cookie, which the browser sends by itself: the origin must be declared.
-ORIGIN_REQUIRED = frozenset({("POST", LOGIN_PATH), ("POST", LOGOUT_PATH)})
+ORIGIN_REQUIRED = frozenset(
+    {("POST", LOGIN_PATH), ("POST", LOGOUT_PATH), ("POST", FIRST_PASSWORD_PATH)}
+)
 
 # With the prefix, browsers only accept it from this host and with HTTPS.
 COOKIE = "__Host-tirocinio_login" if settings.LOGIN_COOKIE_SECURE else "tirocinio_login"

@@ -17,7 +17,14 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticCustomError
 
-from tirocinio.models import DegreeLevel, Internship, Offer, RegisterEntry, Role
+from tirocinio.models import (
+    DegreeLevel,
+    Internship,
+    Notification,
+    Offer,
+    RegisterEntry,
+    Role,
+)
 from tirocinio.validators.common import MAX_PASSWORD_LENGTH
 
 MAX_REQUIRED_HOURS = 10_000
@@ -94,9 +101,6 @@ NewEmail = Annotated[Email, _checked(validate_email)]
 Password = _required_text(StringConstraints(max_length=MAX_PASSWORD_LENGTH))
 
 
-Secret = _required_text(StringConstraints(max_length=200))
-
-
 Name = _text(100)
 
 
@@ -146,29 +150,15 @@ class LoginInput(Input):
     password: Password
 
 
-class PasswordResetRequest(Input):
+class FirstPassword(Input):
     email: Email
-
-
-class PasswordResetConfirmation(Input):
-    token: Secret
-    password: Password
+    temporary_password: Password
+    new_password: Password
 
 
 class PasswordChange(Input):
     current_password: Password
     new_password: Password
-
-
-class InvitationToken(Input):
-    token: Secret
-
-
-class InvitationAcceptance(Input):
-    token: Secret
-    first_name: Name
-    last_name: Name
-    password: Password
 
 
 class OfferInput(Input):
@@ -230,14 +220,6 @@ class User(Output):
     last_name: str
     role: Role
     company_id: UUID | None
-
-
-class Invitation(Output):
-    email: str
-    role: Role
-    first_name: str
-    last_name: str
-    company_name: str | None
 
 
 class CompanyRef(Output):
@@ -342,12 +324,17 @@ class Register(Output):
 
 class NotificationOutput(Output):
     id: UUID
-    type: str
+    type: Notification.Type
     internship_id: UUID | None
     offer_title: str | None
     company_name: str | None
+    professor: PersonRef | None
     created_at: datetime
     read_at: datetime | None
+
+
+class UnreadCount(Output):
+    count: int
 
 
 class FeedbackOutput(Output):

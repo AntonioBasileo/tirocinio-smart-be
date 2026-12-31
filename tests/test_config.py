@@ -161,28 +161,39 @@ class SettingsLoadingTests(SimpleTestCase):
     def test_secure_defaults_and_development_mode(self):
         expression = (
             "s.DEBUG, s.LOGIN_COOKIE_SECURE, s.LOGIN_LIFETIME_SECONDS, s.FRONTEND_URL,"
-            " s.EMAIL_BACKEND.split('.')[-2], s.OAUTH2_PROVIDER['ALLOWED_REDIRECT_URI_SCHEMES']"
+            " s.OAUTH2_PROVIDER['ALLOWED_REDIRECT_URI_SCHEMES']"
         )
         self.assertEqual(
             self.printed(expression, DJANGO_ALLOWED_HOSTS="smart.example.test"),
-            "False True 28800 https://smart.example.test dummy ['https']",
+            "False True 28800 https://smart.example.test ['https']",
         )
         self.assertEqual(
             self.printed(expression, DJANGO_DEBUG="true"),
-            "True False 28800 http://localhost:4200 console ['https', 'http']",
+            "True False 28800 http://localhost:4200 ['https', 'http']",
         )
 
-    def test_frontend_url_and_mail_server(self):
+    def test_the_frontend_url_is_the_issuer(self):
         self.assertEqual(
             self.printed(
-                "s.FRONTEND_URL, s.OAUTH2_PROVIDER['OIDC_ISS_ENDPOINT'], s.EMAIL_USE_TLS,"
-                " s.EMAIL_BACKEND.split('.')[-2]",
+                "s.FRONTEND_URL, s.OAUTH2_PROVIDER['OIDC_ISS_ENDPOINT']",
                 DJANGO_FRONTEND_URL="https://a.example.test/",
-                DJANGO_EMAIL_HOST="smtp.invalid",
-                DJANGO_DEBUG="true",
             ),
-            "https://a.example.test https://a.example.test True smtp",
+            "https://a.example.test https://a.example.test",
         )
+
+    def test_the_mail_variables_are_ignored(self):
+        expression = (
+            "s.EMAIL_BACKEND, s.EMAIL_HOST, s.EMAIL_PORT, s.EMAIL_HOST_USER,"
+            " s.EMAIL_HOST_PASSWORD, s.EMAIL_USE_TLS, s.DEFAULT_FROM_EMAIL"
+        )
+        names = ("HOST", "PORT", "USER", "PASSWORD", "USE_TLS", "FROM")
+        mail = {f"DJANGO_EMAIL_{name}": MARKER for name in names}
+        for debug in ("false", "true"):
+            with self.subTest(debug=debug):
+                env = {"DJANGO_DEBUG": debug, "DJANGO_ALLOWED_HOSTS": "a.example.test"}
+                printed = self.printed(expression, **env, **mail)
+                self.assertEqual(printed, self.printed(expression, **env))
+                self.assertNotIn(MARKER, printed)
 
     def test_cookie_name_in_development(self):
         result = load_settings("from api.auth import COOKIE\nprint(COOKIE)", DJANGO_DEBUG="true")
@@ -231,14 +242,3 @@ class StartupCheckTests(SimpleTestCase):
             DJANGO_FRONTEND_URL="https://app.example.test",
         )
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-
-    def test_the_server_warns_when_no_email_can_be_sent(self):
-        for env, warned in (
-            ({}, True),
-            ({"DJANGO_EMAIL_HOST": "smtp.invalid"}, False),
-            ({"DJANGO_DEBUG": "true"}, False),
-        ):
-            with self.subTest(env=env):
-                result = load_settings("import config.asgi", **env)
-                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-                self.assertEqual("DJANGO_EMAIL_HOST is not set" in result.stderr, warned)

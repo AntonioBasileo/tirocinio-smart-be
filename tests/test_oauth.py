@@ -477,7 +477,7 @@ class AutomaticSignOutTests(Devices):
 
     def deactivate_with_save(self, update_fields):
         user = User.objects.get(pk=self.user.pk)
-        user.status = User.Status.INVITED
+        user.status = User.Status.DISABLED
         user.save(update_fields=update_fields)
         self.assert_tokens_dead()
         self.reactivate()
@@ -490,14 +490,14 @@ class AutomaticSignOutTests(Devices):
         self.deactivate_with_save(["status"])
 
     def test_deactivation_with_queryset_update(self):
-        User.objects.filter(pk=self.user.pk).update(status=User.Status.INVITED)
+        User.objects.filter(pk=self.user.pk).update(status=User.Status.DISABLED)
         self.assert_tokens_dead()
         self.reactivate()
         self.assert_signed_out_everywhere()
 
     def test_deactivation_with_bulk_update(self):
         user = User.objects.get(pk=self.user.pk)
-        user.status = User.Status.INVITED
+        user.status = User.Status.DISABLED
         User.objects.bulk_update([user], ["status"])
         self.reactivate()
         self.assert_signed_out_everywhere()

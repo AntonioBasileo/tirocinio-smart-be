@@ -70,8 +70,8 @@ AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "tirocinio.validators.common.MaximumLengthValidator"},
 ]
 
-# The address of the front end as the browser sees it: base of the links sent by email and OAuth2
-# issuer. Never taken from the request.
+# The address of the front end as the browser sees it: the OAuth2 issuer. Never
+# taken from the request.
 FRONTEND_URL = (
     os.environ.get("DJANGO_FRONTEND_URL")
     or ("http://localhost:4200" if DEBUG else f"https://{ALLOWED_HOSTS[0]}")
@@ -93,22 +93,6 @@ if not DEBUG:
         raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS cannot hold wildcards")
     if not FRONTEND_URL.startswith("https://"):
         raise ImproperlyConfigured("DJANGO_FRONTEND_URL must use https")
-
-# Without a server, development prints the emails; otherwise they are dropped, never logged: they
-# hold secret links.
-EMAIL_HOST = os.environ.get("DJANGO_EMAIL_HOST", "")
-if EMAIL_HOST:
-    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
-elif DEBUG:
-    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
-else:
-    EMAIL_BACKEND = "django.core.mail.backends.dummy.EmailBackend"
-EMAIL_PORT = int(os.environ.get("DJANGO_EMAIL_PORT") or 587)
-EMAIL_HOST_USER = os.environ.get("DJANGO_EMAIL_USER", "")
-EMAIL_HOST_PASSWORD = os.environ.get("DJANGO_EMAIL_PASSWORD", "")
-EMAIL_USE_TLS = os.environ.get("DJANGO_EMAIL_USE_TLS", "true").lower() == "true"
-EMAIL_TIMEOUT = 10
-DEFAULT_FROM_EMAIL = os.environ.get("DJANGO_EMAIL_FROM") or "no-reply@localhost"
 
 # The only OAuth2 client: the Angular application (public, Authorization Code with PKCE).
 FRONTEND_CLIENT_ID = "tirocinio-smart-fe"

@@ -6,7 +6,7 @@ from typing import Annotated, Any
 from urllib.parse import urlencode
 
 from django.conf import settings
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
@@ -14,16 +14,11 @@ from api import presenters
 from api.auth import (
     AUTHORIZE_PATH,
     COOKIE,
-    INVITATION_ACCEPT_PATH,
-    INVITATION_LOOKUP_PATH,
+    FIRST_PASSWORD_PATH,
     LOGIN_PATH,
     LOGOUT_PATH,
-    REGISTER_PATH,
-    RESET_CONFIRM_PATH,
-    RESET_REQUEST_PATH,
     REVOKE_PATH,
     TOKEN_PATH,
-    VERIFY_EMAIL_PATH,
     delete_login_cookie,
     set_login_cookie,
     with_connection,
@@ -39,29 +34,43 @@ from api.routing import (
     require_role,
 )
 from api.schemas import common as common_schemas
-from api.schemas import student as student_schemas
 from tirocinio import models, oauth
-from tirocinio.services import student as student_services
 from tirocinio.services.common import accounts as accounts_services
 from tirocinio.services.common import catalog as catalog_services
 from tirocinio.services.common import internships as internships_services
-from tirocinio.services.common import invitations as invitations_services
 from tirocinio.services.common import lookups as lookups_services
 from tirocinio.services.common import register as register_services
+from tirocinio.services.common import temporary_passwords
 
 public = APIRouter(route_class=DatabaseRoute)  # Reached without a token.
 router = protected_router()
 
 
-async def _slow_down(credentials: common_schemas.LoginInput) -> common_schemas.LoginInput:
-    """Waits here, in the event loop, so that no thread is held. It hands over the body, which is
-    declared only here."""
-    delay = await run_in_threadpool(
-        with_connection(accounts_services.login_delay), credentials.email
-    )
+async def _wait_for(email: str) -> None:
+    """Waits here, in the event loop, so that no thread is held."""
+    delay = await run_in_threadpool(with_connection(accounts_services.login_delay), email)
     if delay:
         await asyncio.sleep(delay)
+
+
+# They hand over the body, which is declared only here.
+async def _slow_down(credentials: common_schemas.LoginInput) -> common_schemas.LoginInput:
+    await _wait_for(credentials.email)
     return credentials
+
+
+async def _slow_down_first(body: common_schemas.FirstPassword) -> common_schemas.FirstPassword:
+    await _wait_for(body.email)
+    return body
+
+
+def _wrong_credentials() -> ApiError:
+    return ApiError(401, "INVALID_CREDENTIALS", "Email o password non corretti")
+
+
+def _signed_in(request: Request, response: Response, user: models.User) -> common_schemas.User:
+    set_login_cookie(response, accounts_services.start_login(user, request.cookies.get(COOKIE)))
+    return presenters.user(user)
 
 
 @public.post(LOGIN_PATH, dependencies=[JSON])
@@ -75,9 +84,24 @@ def login(
         credentials.email, credentials.password, address(request)
     )
     if user is None:
-        raise ApiError(401, "INVALID_CREDENTIALS", "Email o password non corretti")
-    set_login_cookie(response, accounts_services.start_login(user, request.cookies.get(COOKIE)))
-    return presenters.user(user)
+        raise _wrong_credentials()
+    temporary_passwords.refuse_sign_in(user)
+    return _signed_in(request, response, user)
+
+
+@public.post(FIRST_PASSWORD_PATH, dependencies=[JSON])
+def choose_first_password(
+    request: Request,
+    response: Response,
+    body: Annotated[common_schemas.FirstPassword, Depends(_slow_down_first)],
+) -> common_schemas.User:
+    """Replaces a temporary password, and signs in as `login` does."""
+    user = temporary_passwords.choose(
+        body.email, body.temporary_password, body.new_password, address(request)
+    )
+    if user is None:
+        raise _wrong_credentials()
+    return _signed_in(request, response, user)
 
 
 @public.post(LOGOUT_PATH, status_code=204, response_class=Response)
@@ -91,28 +115,6 @@ def logout(request: Request) -> Response:
     response = Response(status_code=204) if users else http_problem(401)
     delete_login_cookie(response)
     return response
-
-
-@public.post(RESET_REQUEST_PATH, status_code=202, dependencies=[JSON])
-def request_password_reset(
-    request: Request, tasks: BackgroundTasks, reset: common_schemas.PasswordResetRequest
-) -> None:
-    """The same answer whether the account exists or not."""
-    if accounts_services.count_reset_request(reset.email, address(request)):
-        tasks.add_task(with_connection(accounts_services.send_password_reset), reset.email)
-
-
-@public.post(
-    RESET_CONFIRM_PATH,
-    status_code=204,
-    response_class=Response,
-    dependencies=[JSON],
-)
-def confirm_password_reset(
-    request: Request, reset: common_schemas.PasswordResetConfirmation
-) -> None:
-    """Sets the new password and signs the user out everywhere, tokens included."""
-    accounts_services.reset_password(reset.token, reset.password, address(request))
 
 
 def _oauth_request(request: Request, form: bytes = b"", user: Any = None) -> oauth.OAuthRequest:
@@ -204,43 +206,6 @@ def change_password(request: Request, change: common_schemas.PasswordChange) -> 
     response = Response(status_code=204)
     set_login_cookie(response, token)
     return response
-
-
-@public.post(REGISTER_PATH, status_code=202, dependencies=[JSON])
-def sign_up(
-    request: Request, tasks: BackgroundTasks, body: student_schemas.RegistrationRequest
-) -> None:
-    """The same answer for every email: everything else happens afterwards."""
-    if student_services.count_request(body.email, address(request)):
-        tasks.add_task(with_connection(student_services.send_verification), body.email)
-
-
-@public.post(VERIFY_EMAIL_PATH, status_code=204, response_class=Response, dependencies=[JSON])
-def verify_email(request: Request, body: student_schemas.Verification) -> None:
-    """Creates the account of the student. It does not sign in."""
-    student_services.complete(**body.model_dump(), address=address(request))
-
-
-@public.post(INVITATION_LOOKUP_PATH, dependencies=[JSON])
-def lookup_invitation(
-    request: Request, body: common_schemas.InvitationToken
-) -> common_schemas.Invitation:
-    user = invitations_services.invited_user(body.token, address(request))
-    company = getattr(user, "company", None)
-    return common_schemas.Invitation(
-        email=user.email,
-        role=user.role,
-        first_name=user.first_name,
-        last_name=user.last_name,
-        company_name=company.name if company else None,
-    )
-
-
-@public.post(INVITATION_ACCEPT_PATH, status_code=204, response_class=Response, dependencies=[JSON])
-def accept_invitation(request: Request, body: common_schemas.InvitationAcceptance) -> None:
-    invitations_services.accept_invitation(
-        body.token, body.first_name, body.last_name, body.password, address(request)
-    )
 
 
 OFFER_EDITORS = require_role(models.Role.COMPANY, models.Role.ADMIN)
@@ -402,10 +367,21 @@ FEEDBACK_READERS = require_role(models.Role.COMPANY, models.Role.PROFESSOR)
 
 
 @router.get("/notifications")
-def list_notifications(request: Request) -> list[common_schemas.NotificationOutput]:
-    return [
-        presenters.notification(n) for n in register_services.notifications_of(request.state.user)
-    ]
+def list_notifications(
+    request: Request, query: Paging, read: bool | None = None
+) -> common_schemas.Page[common_schemas.NotificationOutput]:
+    found = register_services.notifications_of(request.state.user, read, query)
+    return presenters.page(found, presenters.notification)
+
+
+@router.get("/notifications/unread-count")
+def count_unread_notifications(request: Request) -> common_schemas.UnreadCount:
+    return common_schemas.UnreadCount(count=register_services.unread_count(request.state.user))
+
+
+@router.post("/notifications/read-all", status_code=204, response_class=Response)
+def read_all_notifications(request: Request) -> None:
+    register_services.mark_all_read(request.state.user)
 
 
 @router.post("/notifications/{notification_id}/read", status_code=204, response_class=Response)

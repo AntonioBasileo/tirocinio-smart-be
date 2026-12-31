@@ -74,11 +74,11 @@ class SignInTests(OAuthTestCase):
         self.assertEqual(self.sign_in(user.email).json()["companyId"], str(company.id))
 
     def test_wrong_credentials_and_inactive_users_get_the_same_answer(self):
-        make_user("invited@unisa.it", status=User.Status.INVITED)
+        make_user("off@unisa.it", status=User.Status.DISABLED)
         answers = set()
         for email, password in (
             (EMAIL, "wrong"),
-            ("invited@unisa.it", PASSWORD),
+            ("off@unisa.it", PASSWORD),
             ("nobody@unisa.it", PASSWORD),
             ("not an email", PASSWORD),
         ):

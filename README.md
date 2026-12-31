@@ -12,12 +12,13 @@ correzione della matricola, interruzione di un tirocinio e sostituzione del dele
 
 Quattro ruoli, ciascuno con i propri endpoint:
 
-- **Studente:** si registra con l'email `@studenti.unisa.it`, sceglie il professore, chiede un tirocinio su
-  un'offerta e compila il registro delle presenze.
-- **Professore:** segue gli studenti che lo hanno scelto, propone offerte, approva richieste e registro.
+- **Studente:** sceglie il professore, chiede un tirocinio su un'offerta e compila il registro delle presenze.
+- **Professore:** segue i suoi studenti, propone offerte, approva richieste e registro.
 - **Delegato dell'azienda:** gestisce le offerte, approva richieste e giornate, lascia un feedback.
-- **Admin:** invita professori e admin, inserisce le aziende, gestisce utenti, convenzioni e ore
-  predefinite e interrompe tirocini.
+- **Admin:** crea tutti gli account (studenti, professori, admin e, con l'azienda, il delegato), inserisce le
+  aziende, gestisce utenti, convenzioni e ore predefinite e interrompe tirocini.
+
+Non ci sono registrazione autonoma, inviti né email: il back end non ne manda nessuna.
 
 Un tirocinio passa da `PENDING_PROFESSOR` a `PENDING_COMPANY`, `ACTIVE` e `COMPLETED`; può finire `REJECTED`,
 `CANCELLED` o `INTERRUPTED`. Diventa `COMPLETED` quando il professore approva il registro, a monte ore
@@ -37,14 +38,38 @@ OAuth2 authorization code con PKCE (`S256`), un solo client pubblico `tirocinio-
 2. `GET /api/oauth/authorize` usa il cookie e rimanda al `redirect_uri` con il codice; senza cookie rimanda
    alla pagina `/accedi` del front end.
 3. `POST /api/oauth/token` scambia il codice (e poi il refresh token) con un access token.
-4. Ogni richiesta porta `Authorization: Bearer <token>`, salvo quelle pubbliche (accesso, registrazione,
-   inviti, recupero password).
+4. Ogni richiesta porta `Authorization: Bearer <token>`, salvo quelle di accesso.
 
 Il codice dura 60 secondi, l'access token 10 minuti; il refresh token cambia a ogni uso. Tutto finisce 8 ore
 dopo la password. `POST /api/auth/logout` chiude tutti i dispositivi.
 
-Registrazione, inviti e recupero password mandano un link a una pagina del front end
-(`/verifica-email`, `/invito`, `/reimposta-password`) con il token dopo `#token=`.
+### Utenti e password
+
+- **Creazione:** l'admin crea l'account con `POST /api/users` (per uno studente anche matricola, livello di
+  laurea, skill e, se vuole, il professore) o, per un delegato, con `POST /api/companies` e
+  `PUT /api/companies/{company_id}/delegate`. La risposta contiene una **password provvisoria**, che non si può più
+  rileggere: l'admin la consegna alla persona.
+- **Primo accesso:** con la password provvisoria `POST /api/auth/login` risponde 403
+  `PASSWORD_CHANGE_REQUIRED` e non dà cookie né token. La persona ne sceglie una sua con
+  `POST /api/auth/first-password` (`{ email, temporaryPassword, newPassword }`), che la fa anche accedere.
+- **Scadenza:** la password provvisoria vale 7 giorni, poi 403 `TEMPORARY_PASSWORD_EXPIRED`.
+- **Password dimenticata:** l'admin ne genera un'altra con `POST /api/users/{user_id}/temporary-password`: la
+  vecchia smette di valere, tutti i dispositivi vengono disconnessi e la persona trova una notifica. Lo
+  stesso vale per chi viene riattivato.
+- **Cambio password:** chi è collegato la cambia nell'app (`POST /api/me/password`).
+- **Ultimo admin:** nessun admin può reimpostare la propria password dall'app. Se non ce n'è un altro, dal
+  server: `.venv/bin/python manage.py changepassword <email in minuscolo>`. La password scelta così (come con
+  `createsuperuser`) non è provvisoria. Dopo troppi tentativi sbagliati attendere 15 minuti.
+
+Chi conosce la password provvisoria può usarla al posto del titolare finché questi non ne sceglie una sua:
+un admin potrebbe quindi accedere come un altro utente. È un rischio accettato; ogni reimpostazione lascia
+una notifica all'utente e una riga di log con i soli identificativi.
+
+### Notifiche
+
+Ognuno vede e segna solo le proprie: `GET /api/notifications` (paginato, dalla più recente, con
+`read=true|false`), `GET /api/notifications/unread-count`, `POST /api/notifications/{notification_id}/read` e
+`POST /api/notifications/read-all`.
 
 ### Risposte
 
@@ -122,11 +147,6 @@ Le altre variabili sono facoltative:
 | `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | separati da virgole; senza jolly fuori dallo sviluppo |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | vuoto | solo se l'origine del browser è diversa dall'host ricevuto |
 | `DJANGO_FRONTEND_URL` | `http://localhost:4200` con debug, altrimenti `https://` e il primo host | indirizzo del front end visto dal browser |
-| `DJANGO_EMAIL_HOST` | vuoto | server SMTP, vedi [Email](#email) |
-| `DJANGO_EMAIL_PORT` | `587` | |
-| `DJANGO_EMAIL_USER`, `DJANGO_EMAIL_PASSWORD` | vuoti | credenziali SMTP |
-| `DJANGO_EMAIL_USE_TLS` | `true` | |
-| `DJANGO_EMAIL_FROM` | `no-reply@localhost` | mittente |
 
 ### Database
 
@@ -167,7 +187,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
 - Le date sono salvate in UTC.
 
 Le migrazioni `0001` e `0002` risultano applicate senza errori a un MySQL; la `0003`, che elimina la tabella
-del vecchio registro delle azioni con il suo contenuto, è stata provata solo su SQLite. Dopo `migrate`
+del vecchio registro delle azioni con il suo contenuto, e le successive sono state provate solo su SQLite.
+La `0005` rende attivo chi non aveva ancora accettato l'invito, con una password provvisoria già scaduta:
+l'admin gliene genera una. La `0006` elimina le tabelle degli inviti, dei link di recupero e delle
+registrazioni in sospeso, con il loro contenuto. Le variabili `DJANGO_EMAIL_*` rimaste in `.env.example` o
+nell'ambiente sono ignorate. Dopo `migrate`
 controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
 
 ## Avvio
@@ -208,10 +232,9 @@ viste, URLconf né middleware di Django.
   `common.py` (nei servizi `common` è una cartella, vedi sotto). Ciò che riguarda un solo ruolo sta nel suo
   file; ciò che è usato da più ruoli, o è pubblico, sta in `common.py`, senza duplicati. Un endpoint con
   regole diverse per ruolo resta intero in `common.py`. Nessun file di ruolo importa quello di un altro
-  ruolo, e `common.py` non importa i file di ruolo (in `api/routes/common.py` fanno eccezione i servizi
-  degli endpoint pubblici dello studente).
+  ruolo, e `common.py` non importa i file di ruolo.
 - In `tirocinio/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
-  visibilità, pagine), `accounts.py` (accessi e password), `invitations.py`, `catalog.py` (offerte),
+  visibilità, pagine), `accounts.py` (accessi e password), `temporary_passwords.py`, `catalog.py` (offerte),
   `internships.py` e `register.py` (registro, notifiche, feedback). Si importa il modulo che serve:
   `__init__.py` non riespone nulla.
 - I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
@@ -242,13 +265,6 @@ L'accesso è limitato a 5 tentativi ogni 15 minuti per indirizzo (per IPv6 la re
 per indirizzo; dopo 11 tentativi falliti su un account da qualsiasi indirizzo, dal dodicesimo ogni
 verifica viene rallentata, fino a 5 secondi, senza bloccarlo. I contatori stanno nel database.
 
-## Email
-
-Servono per registrazione, inviti e recupero password. Con `DJANGO_EMAIL_HOST` si usa quel server SMTP (variabili in
-[Configurazione](#configurazione)); senza,
-con `DJANGO_DEBUG=true` le email sono stampate in console, altrimenti **vengono scartate** e il server lo
-segnala all'avvio.
-
 ## Test
 
 ```sh
@@ -262,7 +278,7 @@ I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*
 
 ## Prima della produzione
 
-- Impostare `DJANGO_FRONTEND_URL` (link nelle email ed emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
+- Impostare `DJANGO_FRONTEND_URL` (emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
   `DJANGO_DEBUG` spento il server non si avvia se l'URL non è `https`, se gli host contengono jolly (`*` o
   un punto iniziale) o se `DJANGO_CSRF_TRUSTED_ORIGINS` contiene origini non `https` o jolly.
 - Il limite ai tentativi dipende dall'indirizzo del client. Il proxy deve **sovrascrivere**

@@ -116,7 +116,9 @@ class LoadingTests(EnvFileTestCase):
             self.assertEqual(environ["DJANGO_EMAIL_USER"], f"{MARKER} #quoted ${{DB_NAME}}")
             self.assertEqual(environ["DJANGO_EMAIL_PASSWORD"], f"{MARKER}-mail")
             self.assertNotIn("DJANGO_EMAIL_FROM", environ)
-            self.assertIn(f"{MARKER}-mail", report["settings"])
+            self.assertIn(f"{MARKER}-user", report["settings"])
+            # The variables of the mail, left in an old file, do nothing.
+            self.assertNotIn(f"{MARKER}-mail", report["settings"])
 
     def test_a_file_named_env_is_ignored(self):
         for folder in (self.project, self.elsewhere):

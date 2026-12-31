@@ -19,7 +19,6 @@ from tirocinio.models.common import (
     LoginThrottle,
     Notification,
     Offer,
-    OneTimeToken,
     Proposal,
     RefreshFamily,
     RegisterEntry,
@@ -30,7 +29,6 @@ from tirocinio.models.common import (
     UserQuerySet,
     UUIDModel,
 )
-from tirocinio.models.student import PendingRegistration
 
 __all__ = [
     "AccessEpoch",
@@ -44,8 +42,6 @@ __all__ = [
     "LoginThrottle",
     "Notification",
     "Offer",
-    "OneTimeToken",
-    "PendingRegistration",
     "Proposal",
     "RefreshFamily",
     "RegisterEntry",

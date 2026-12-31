@@ -24,8 +24,8 @@ MATRIX = {
     ("GET", "/api/me"): ALL,
     ("POST", "/api/me/password"): ALL,
     ("GET", "/api/users"): (A,),
-    ("POST", "/api/users/invitations"): (A,),
-    ("POST", "/api/users/{user_id}/invitation"): (A,),
+    ("POST", "/api/users"): (A,),
+    ("POST", "/api/users/{user_id}/temporary-password"): (A,),
     ("POST", "/api/users/{user_id}/deactivate"): (A,),
     ("POST", "/api/users/{user_id}/reactivate"): (A,),
     ("POST", "/api/users/{user_id}/erase"): (A,),
@@ -66,6 +66,8 @@ MATRIX = {
     ("POST", "/api/internships/{internship_id}/register/entries/{entry_id}/reject"): (C,),
     ("POST", "/api/internships/{internship_id}/register/final-approval"): (P,),
     ("GET", "/api/notifications"): ALL,
+    ("GET", "/api/notifications/unread-count"): ALL,
+    ("POST", "/api/notifications/read-all"): ALL,
     ("POST", "/api/notifications/{notification_id}/read"): ALL,
     ("GET", "/api/internships/{internship_id}/feedback"): (P, C),
     ("POST", "/api/internships/{internship_id}/feedback"): (C,),
@@ -234,7 +236,7 @@ class OwnershipTests(WorldTestCase):
 
     def test_admin_actions_on_unknown_ids(self):
         for method, path, body in (
-            ("POST", "/api/users/{}/invitation", None),
+            ("POST", "/api/users/{}/temporary-password", None),
             ("POST", "/api/users/{}/deactivate", {}),
             ("POST", "/api/users/{}/reactivate", None),
             ("POST", "/api/users/{}/erase", {"confirmEmail": "a@studenti.unisa.it"}),

@@ -1,11 +1,9 @@
 """The people and things of the domain tests, and authenticated calls to the API."""
 
 import json
-import re
 from datetime import UTC, date, datetime, time, timedelta
-from urllib.parse import unquote
 
-from django.core import mail
+from django.db import connection, transaction
 
 from tests.browser import Browser
 from tests.support import OAuthTestCase, make_user
@@ -17,6 +15,7 @@ from tirocinio.models import (
     Role,
     StudentProfile,
 )
+from tirocinio.services.common import temporary_passwords
 
 A_DAY = date(2026, 3, 10)
 # When the internships that have been active started: before every day of the tests.
@@ -93,8 +92,20 @@ def yesterday():
     return date.today() - timedelta(days=2)
 
 
-def token_in_the_last_email():
-    return unquote(re.search(r"#token=(\S+)", mail.outbox[-1].body)[1])
+def give_temporary_password(user):
+    """As an administrator would, and returns it."""
+    with transaction.atomic():
+        return temporary_passwords.issue(user).password
+
+
+def database_rows():
+    """Every row of every table, as text."""
+    found = []
+    with connection.cursor() as cursor:
+        for table in connection.introspection.table_names(cursor):
+            cursor.execute(f'SELECT * FROM "{table}"')  # noqa: S608  (names of the schema)
+            found += [(table, str(row)) for row in cursor.fetchall()]
+    return found
 
 
 class ApiTestCase(OAuthTestCase):

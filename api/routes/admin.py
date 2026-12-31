@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import BackgroundTasks, Query, Request
+from fastapi import Query, Request
 from fastapi.responses import Response
 
 from api import presenters
@@ -25,44 +25,33 @@ def list_users(
     return presenters.page(admin_services.list_users(role, query), presenters.managed_user)
 
 
-@router.post("/users/invitations", status_code=201, dependencies=[JSON])
-def invite_user(
-    body: admin_schemas.UserInvitation, tasks: BackgroundTasks
-) -> admin_schemas.ManagedUser:
-    user, token = admin_services.invite(body.email, body.first_name, body.last_name, body.role)
-    tasks.add_task(admin_services.send_invitation, user.email, token)
-    return presenters.managed_user(user)
+@router.post("/users", status_code=201, dependencies=[JSON])
+def create_user(body: admin_schemas.NewUser) -> admin_schemas.UserWithPassword:
+    """A student comes with their profile."""
+    profile = body.model_dump()
+    person = {key: profile.pop(key) for key in ("email", "first_name", "last_name", "role")}
+    user, credential = admin_services.create_user(**person, profile=profile or None)
+    return presenters.user_with_password(user, credential)
 
 
-@router.post(
-    "/users/{user_id}/invitation",
-    status_code=204,
-    response_class=Response,
-)
-def resend_invitation(user_id: str, tasks: BackgroundTasks) -> None:
-    invitation = admin_services.reinvite(user_id)
-    tasks.add_task(admin_services.send_invitation, *invitation)
+@router.post("/users/{user_id}/temporary-password")
+def reset_password(request: Request, user_id: str) -> admin_schemas.UserWithPassword:
+    user, credential = admin_services.reset_password(request.state.user, user_id)
+    return presenters.user_with_password(user, credential)
 
 
 @router.post("/users/{user_id}/deactivate", dependencies=[JSON])
 def deactivate_user(
-    request: Request, user_id: str, body: admin_schemas.Deactivation, tasks: BackgroundTasks
+    request: Request, user_id: str, body: admin_schemas.Deactivation
 ) -> admin_schemas.ManagedUser:
-    user, warned = admin_services.deactivate(
-        request.state.user, user_id, body.replacement_professor_id
-    )
-    if warned:
-        tasks.add_task(admin_services.send_deactivation, warned)
+    user = admin_services.deactivate(request.state.user, user_id, body.replacement_professor_id)
     return presenters.managed_user(user)
 
 
 @router.post("/users/{user_id}/reactivate")
-def reactivate_user(
-    request: Request, user_id: str, tasks: BackgroundTasks
-) -> admin_schemas.ManagedUser:
-    user, token = admin_services.reactivate(request.state.user, user_id)
-    tasks.add_task(admin_services.send_reactivation, user.email, token)
-    return presenters.managed_user(user)
+def reactivate_user(request: Request, user_id: str) -> admin_schemas.UserWithPassword:
+    user, credential = admin_services.reactivate(request.state.user, user_id)
+    return presenters.user_with_password(user, credential)
 
 
 @router.post(
@@ -97,13 +86,10 @@ def list_companies(
 
 
 @router.post("/companies", status_code=201, dependencies=[JSON])
-def create_company(
-    body: admin_schemas.CompanyInput, tasks: BackgroundTasks
-) -> admin_schemas.CompanyOutput:
+def create_company(body: admin_schemas.CompanyInput) -> admin_schemas.CompanyWithPassword:
     data = body.model_dump(exclude={"delegate"})
-    company, token = admin_services.create_company(data, body.delegate.model_dump())
-    tasks.add_task(admin_services.send_invitation, company.delegate.email, token)
-    return presenters.company(company)
+    company, credential = admin_services.create_company(data, body.delegate.model_dump())
+    return presenters.company_with_password(company, credential)
 
 
 @router.put("/companies/{company_id}/agreement", dependencies=[JSON])
@@ -114,14 +100,13 @@ def set_agreement(company_id: str, body: admin_schemas.Agreement) -> admin_schem
 
 @router.put("/companies/{company_id}/delegate", dependencies=[JSON])
 def replace_delegate(
-    company_id: str, body: admin_schemas.Delegate, tasks: BackgroundTasks
-) -> admin_schemas.CompanyOutput:
-    """Invites the new delegate; the previous one loses every access, and is told."""
-    company, token, previous = admin_services.replace_delegate(company_id, body.model_dump())
-    # The warning first: a failure of one email does not stop the other.
-    tasks.add_task(admin_services.send_delegate_revocation, previous)
-    tasks.add_task(admin_services.send_invitation, company.delegate.email, token)
-    return presenters.company(company)
+    request: Request, company_id: str, body: admin_schemas.Delegate
+) -> admin_schemas.CompanyWithPassword:
+    """The previous delegate loses every access."""
+    company, credential = admin_services.replace_delegate(
+        request.state.user, company_id, body.model_dump()
+    )
+    return presenters.company_with_password(company, credential)
 
 
 @router.get("/companies/{company_id}/pending-requests")

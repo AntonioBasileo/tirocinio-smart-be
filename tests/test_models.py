@@ -1,12 +1,14 @@
 """Persistence rules: users and the database constraints (on SQLite, not MySQL)."""
 
-from datetime import date, time
+from datetime import date, time, timedelta
 
 from django.contrib.auth import authenticate
+from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.utils import timezone
 from pydantic import TypeAdapter
 
 from api.schemas.common import OptionalText
@@ -39,13 +41,12 @@ class UserTests(TestCase):
         with self.assertRaises(ValueError):
             make_user("")
 
-    def test_new_users_are_invited_and_cannot_authenticate(self):
+    def test_new_users_are_active_with_a_password_of_their_own(self):
         user = User.objects.create_user("a@example.test", PASSWORD, role=Role.PROFESSOR)
-        self.assertEqual(user.status, User.Status.INVITED)
-        self.assertFalse(user.is_active)
-        self.assertIsNone(authenticate(username=user.email, password=PASSWORD))
+        self.assertEqual((user.status, user.must_change_password), (User.Status.ACTIVE, False))
+        self.assertEqual(authenticate(username=user.email, password=PASSWORD), user)
 
-    def test_invited_user_without_password_has_an_unusable_one(self):
+    def test_user_without_password_has_an_unusable_one(self):
         user = User.objects.create_user("b@example.test", role=Role.PROFESSOR)
         self.assertFalse(user.has_usable_password())
 
@@ -279,36 +280,98 @@ class ChoiceLengthTests(SimpleTestCase):
 
 
 class MigrationTests(TransactionTestCase):
-    TABLE = "tirocinio_auditlogentry"
+    AUDIT = "tirocinio_auditlogentry"
+    REMOVED = {"tirocinio_onetimetoken", "tirocinio_pendingregistration"}
+    LATEST = [("tirocinio", "0006_remove_invitations_and_registrations")]
+
+    def setUp(self):
+        self.addCleanup(self.migrate, self.LATEST)
 
     def tables(self):
         return set(connection.introspection.table_names())
 
+    def migrate(self, target):
+        MigrationExecutor(connection).migrate(target)
+
+    def back_to(self, name):
+        """The historical models of that moment: the current ones have newer columns."""
+        target = [("tirocinio", name)]
+        self.migrate(target)
+        return MigrationExecutor(connection).loader.project_state(target).apps
+
+    def make(self, apps, email, role="PROFESSOR", status="ACTIVE", password=PASSWORD):
+        return apps.get_model("tirocinio", "User").objects.create(
+            email=email,
+            first_name="A",
+            last_name="B",
+            role=role,
+            status=status,
+            password=make_password(password),
+        )
+
+    def test_the_latest_migration(self):
+        leaves = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
+        self.assertEqual(leaves, self.LATEST)
+
     def test_the_audit_log_is_dropped_and_the_other_data_stays(self):
-        before = [("tirocinio", "0002_auditlogentry")]
-        latest = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
-        self.assertEqual(latest, [("tirocinio", "0003_delete_auditlogentry")])
-        try:
-            executor = MigrationExecutor(connection)
-            executor.migrate(before)
-            self.assertIn(self.TABLE, self.tables())
-            executor = MigrationExecutor(connection)
-            apps = executor.loader.project_state(before).apps
-            entry = apps.get_model("tirocinio", "AuditLogEntry")
-            user = make_user()
-            company = make_company(make_user("hr@acme.test", Role.COMPANY))
-            entry.objects.create(
-                action="USER_INVITED",
-                actor_id=user.pk,
-                actor_email=user.email,
-                target_email="someone@unisa.it",
-            )
-            self.assertEqual(entry.objects.count(), 1)
+        apps = self.back_to("0002_auditlogentry")
+        self.assertIn(self.AUDIT, self.tables())
+        user = self.make(apps, "a@unisa.it")
+        entry = apps.get_model("tirocinio", "AuditLogEntry")
+        entry.objects.create(
+            action="USER_INVITED",
+            actor_id=user.pk,
+            actor_email=user.email,
+            target_email="someone@unisa.it",
+        )
 
-            MigrationExecutor(connection).migrate(latest)
+        self.migrate(self.LATEST)
 
-            self.assertNotIn(self.TABLE, self.tables())
-            self.assertEqual(User.objects.get(pk=user.pk).email, user.email)
-            self.assertEqual(Company.objects.get(pk=company.pk).delegate_id, company.delegate_id)
-        finally:
-            MigrationExecutor(connection).migrate(latest)
+        self.assertNotIn(self.AUDIT, self.tables())
+        self.assertEqual(User.objects.get(pk=user.pk).email, user.email)
+
+    def test_from_invitations_to_temporary_passwords(self):
+        apps = self.back_to("0003_delete_auditlogentry")
+        self.assertLessEqual(self.REMOVED, self.tables())
+        admin = self.make(apps, "admin@unisa.it", "ADMIN")
+        active = self.make(apps, "active@unisa.it")
+        disabled = self.make(apps, "off@unisa.it", status="DISABLED")
+        invited = self.make(apps, "inv@unisa.it", status="INVITED", password=None)
+        delegate = self.make(apps, "hr@acme.test", "COMPANY", "INVITED", None)
+        company = apps.get_model("tirocinio", "Company").objects.create(
+            name="Acme", vat_number="IT1", delegate=delegate
+        )
+        tomorrow = timezone.now() + timedelta(days=1)
+        apps.get_model("tirocinio", "LoginThrottle").objects.create(
+            key="counter", attempts=3, expires_at=tomorrow
+        )
+        apps.get_model("tirocinio", "OneTimeToken").objects.create(
+            user=invited,
+            purpose="INVITATION",
+            token_hash="a",  # noqa: S106  (not a secret)
+            expires_at=tomorrow,
+        )
+        apps.get_model("tirocinio", "PendingRegistration").objects.create(
+            email="new@studenti.unisa.it",
+            token_hash="b",  # noqa: S106  (not a secret)
+            expires_at=tomorrow,
+        )
+
+        self.migrate(self.LATEST)
+
+        self.assertEqual(self.REMOVED & self.tables(), set())
+        counter = LoginThrottle.objects.get(pk="counter")
+        self.assertEqual((counter.attempts, counter.account), (3, ""))
+        users = {user.pk: user for user in User.objects.all()}
+        self.assertEqual(len(users), 5)
+        for user in (invited, delegate):
+            found = users[user.pk]
+            self.assertEqual((found.status, found.must_change_password), ("ACTIVE", True))
+            self.assertLessEqual(found.temporary_password_expires_at, timezone.now())
+            self.assertFalse(found.has_usable_password())
+        for user, status in ((admin, "ACTIVE"), (active, "ACTIVE"), (disabled, "DISABLED")):
+            found = users[user.pk]
+            self.assertEqual((found.status, found.must_change_password), (status, False))
+            self.assertTrue(found.check_password(PASSWORD))
+        self.assertEqual(Company.objects.get(pk=company.pk).delegate_id, delegate.pk)
+        self.assertEqual(authenticate(username=admin.email, password=PASSWORD), users[admin.pk])

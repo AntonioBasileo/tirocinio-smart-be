@@ -265,10 +265,10 @@ class ProfileTests(WorldTestCase):
         self.assertEqual(self.ok(self.student, "GET", self.PATH)["studentNumber"], "0512100001")
 
     def test_only_active_professors_can_be_chosen(self):
-        invited = make_user("inv@unisa.it", Role.PROFESSOR, status="INVITED")
+        off = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
         names = [p["lastName"] for p in self.ok(self.student, "GET", "/api/professors")]
         self.assertEqual(names, ["Bianchi", "Verdi"])
-        for bad in (invited, self.admin, self.other_student):
+        for bad in (off, self.admin, self.other_student):
             self.refused(
                 self.student,
                 "PUT",

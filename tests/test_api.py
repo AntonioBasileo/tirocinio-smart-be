@@ -20,20 +20,27 @@ from tirocinio.rules import RuleViolation
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# What must be reachable without a token: how one is obtained, given up or recovered.
+# What must be reachable without a token: how one is obtained or given up.
 EXPECTED_PUBLIC = {
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/logout"),
-    ("POST", "/api/auth/password-reset/request"),
-    ("POST", "/api/auth/password-reset/confirm"),
+    ("POST", "/api/auth/first-password"),
     ("GET", "/api/oauth/authorize"),
     ("POST", "/api/oauth/token"),
     ("POST", "/api/oauth/revoke_token"),
+}
+
+# The sign-up, the invitations and the recovery by email: none of it exists any more.
+REMOVED = (
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/verify-email"),
+    ("POST", "/api/auth/password-reset/request"),
+    ("POST", "/api/auth/password-reset/confirm"),
     ("POST", "/api/invitations/lookup"),
     ("POST", "/api/invitations/accept"),
-}
+    ("POST", "/api/users/invitations"),
+    ("POST", "/api/users/00000000-0000-0000-0000-000000000000/invitation"),
+)
 
 SECURITY_HEADERS = {
     "cache-control": "no-store",
@@ -50,8 +57,8 @@ EXPECTED_PROTECTED = {
     ("GET", "/api/me"),
     ("POST", "/api/me/password"),
     ("GET", "/api/users"),
-    ("POST", "/api/users/invitations"),
-    ("POST", "/api/users/{user_id}/invitation"),
+    ("POST", "/api/users"),
+    ("POST", "/api/users/{user_id}/temporary-password"),
     ("POST", "/api/users/{user_id}/deactivate"),
     ("POST", "/api/users/{user_id}/reactivate"),
     ("POST", "/api/users/{user_id}/erase"),
@@ -92,6 +99,8 @@ EXPECTED_PROTECTED = {
     ("POST", "/api/internships/{internship_id}/register/entries/{entry_id}/reject"),
     ("POST", "/api/internships/{internship_id}/register/final-approval"),
     ("GET", "/api/notifications"),
+    ("GET", "/api/notifications/unread-count"),
+    ("POST", "/api/notifications/read-all"),
     ("POST", "/api/notifications/{notification_id}/read"),
     ("GET", "/api/internships/{internship_id}/feedback"),
     ("POST", "/api/internships/{internship_id}/feedback"),
@@ -283,17 +292,25 @@ class InterceptorTests(OAuthTestCase):
                     self.assertEqual(response[name], value, name)
 
 
+class RemovedEndpointTests(OAuthTestCase):
+    def test_not_found_with_a_valid_token_and_closed_without(self):
+        admin = make_user("admin@unisa.it", Role.ADMIN)
+        token = self.tokens_for(admin, Browser())["access_token"]
+        headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+        for method, path in REMOVED:
+            with self.subTest(method=method, path=path):
+                response = Browser().request(method, path, b"{}", headers)
+                self.assert_problem(response, 404, "NOT_FOUND")
+                anonymous = Browser().request(method, path, b"{}")
+                self.assert_problem(anonymous, 401, "UNAUTHENTICATED")
+
+
 class LimitTests(OAuthTestCase):
     POSTS = (
         ("/api/auth/login", "application/json"),
-        ("/api/auth/password-reset/request", "application/json"),
-        ("/api/auth/password-reset/confirm", "application/json"),
+        ("/api/auth/first-password", "application/json"),
         ("/api/oauth/token", FORM),
         ("/api/oauth/revoke_token", FORM),
-        ("/api/auth/register", "application/json"),
-        ("/api/auth/verify-email", "application/json"),
-        ("/api/invitations/lookup", "application/json"),
-        ("/api/invitations/accept", "application/json"),
     )
     LIMIT = 64 * 1024
 

@@ -160,7 +160,7 @@ class RemovedRequestTests(WorldTestCase):
             self.refused(user, "POST", base + "/approve", 404, "NOT_FOUND")
             self.refused(user, "POST", base + "/reject", 404, "NOT_FOUND", {"reason": "no"})
             self.assertEqual(self.ok(student, "GET", "/api/internships")["total"], 0)
-            (notification,) = self.ok(student, "GET", "/api/notifications")
+            (notification,) = self.ok(student, "GET", "/api/notifications")["items"]
             self.assertEqual(
                 (
                     notification["type"],

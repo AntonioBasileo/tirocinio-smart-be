@@ -4,7 +4,7 @@ import hashlib
 from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from tirocinio.models import LoginThrottle
@@ -14,14 +14,16 @@ def _digest(key: str) -> str:
     return hashlib.sha256(key.encode(errors="surrogatepass")).hexdigest()
 
 
-def register_attempt(key: str, limit: int, window_seconds: int) -> bool:
-    """Count an attempt. False, without counting it, once the limit of the window is reached."""
+def register_attempt(key: str, limit: int, window_seconds: int, account: str = "") -> bool:
+    """Count an attempt. False, without counting it, once the limit of the window is reached.
+    `account` is the key of the account the attempt is on, so that a reset of it finds this one."""
     now = timezone.now()
     expires_at = now + timedelta(seconds=window_seconds)
     LoginThrottle.objects.filter(expires_at__lte=now).delete()
     with transaction.atomic():
         row, _ = LoginThrottle.objects.select_for_update().get_or_create(
-            key=_digest(key), defaults={"expires_at": expires_at}
+            key=_digest(key),
+            defaults={"expires_at": expires_at, "account": _digest(account) if account else ""},
         )
         if row.attempts >= limit:
             return False
@@ -38,7 +40,9 @@ def refund_attempt(key: str) -> None:
 
 
 def reset_attempts(key: str) -> None:
-    LoginThrottle.objects.filter(key=_digest(key)).delete()
+    """Forgets the attempts of this key and, for the key of an account, all those on it."""
+    digest = _digest(key)
+    LoginThrottle.objects.filter(Q(key=digest) | Q(account=digest)).delete()
 
 
 def attempts(key: str) -> int:

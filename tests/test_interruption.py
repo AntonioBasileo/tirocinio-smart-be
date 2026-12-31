@@ -97,7 +97,7 @@ class InterruptTests(InterruptionTestCase):
 
     def test_only_the_student_is_told(self):
         self.interrupt()
-        (notification,) = self.ok(self.student, "GET", "/api/notifications")
+        (notification,) = self.ok(self.student, "GET", "/api/notifications")["items"]
         self.assertEqual(
             (
                 notification["type"],
@@ -108,7 +108,7 @@ class InterruptTests(InterruptionTestCase):
             ("INTERNSHIP_INTERRUPTED", str(self.active.id), "Stage", "Acme"),
         )
         for user in (self.professor, self.delegate, self.admin):
-            self.assertEqual(self.ok(user, "GET", "/api/notifications"), [])
+            self.assertEqual(self.ok(user, "GET", "/api/notifications")["items"], [])
 
     def test_all_or_nothing(self):
         with (

@@ -18,9 +18,6 @@ os.environ["DJANGO_ALLOWED_HOSTS"] = "localhost,127.0.0.1,testserver"
 os.environ["DJANGO_CSRF_TRUSTED_ORIGINS"] = ""
 os.environ["DJANGO_FRONTEND_URL"] = "https://app.example.test"
 os.environ["DB_SSL_CA"] = ""
-# No mail server, whatever the environment: the test runner keeps the emails in memory.
-os.environ["DJANGO_EMAIL_HOST"] = ""
-os.environ["DJANGO_EMAIL_FROM"] = ""
 # config.settings, imported below, must not read the developer's file of real values.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 

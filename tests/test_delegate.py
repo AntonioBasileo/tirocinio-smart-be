@@ -1,14 +1,13 @@
 """An administrator replaces the delegate of a company (contract §4, decision of the user)."""
 
+import json
 import secrets
 from unittest import mock
 
-from django.core import mail
-
 from tests.browser import Browser
 from tests.support import PASSWORD
-from tests.world import WorldTestCase, offer_body, token_in_the_last_email
-from tirocinio.models import Company, Feedback, OneTimeToken, User
+from tests.world import WorldTestCase, offer_body
+from tirocinio.models import Company, Feedback, User
 
 EMAIL = "nuovo@acme.test"
 NEW_PASSWORD = secrets.token_urlsafe(16)
@@ -21,17 +20,22 @@ class DelegateTestCase(WorldTestCase):
 
     def replace(self, email=EMAIL, status=200):
         body = {"email": email, "firstName": "Nina", "lastName": "Nuova"}
-        return self.ok(self.admin, "PUT", self.path, body, status)
+        made = self.ok(self.admin, "PUT", self.path, body, status)
+        if status == 200:
+            self.temporary = made["temporaryPassword"]
+            return made["company"]
+        return made
 
-    def accept(self, token):
-        body = {"token": token, "firstName": "Nina", "lastName": "Nuova", "password": NEW_PASSWORD}
-        return self.call(None, "POST", "/api/invitations/accept", body)
-
-    def lookup(self, token):
-        return self.call(None, "POST", "/api/invitations/lookup", {"token": token})
+    def first_password(self, email=EMAIL, temporary=None):
+        body = {
+            "email": email,
+            "temporaryPassword": temporary or self.temporary,
+            "newPassword": NEW_PASSWORD,
+        }
+        return Browser().post("/api/auth/first-password", json.dumps(body))
 
     def sign_in_new(self):
-        self.assertEqual(self.accept(token_in_the_last_email()).status_code, 204)
+        self.assertEqual(self.first_password().status_code, 200)
         new = User.objects.get(email=EMAIL)
         tokens = self.exchange(*self.code_of(new))
         self._bearers[new.pk] = {"authorization": f"Bearer {tokens.json()['access_token']}"}
@@ -44,16 +48,16 @@ class DelegateTestCase(WorldTestCase):
 
 
 class ReplacementTests(DelegateTestCase):
-    def test_the_new_one_is_invited(self):
+    def test_the_new_one_gets_a_temporary_password(self):
         made = self.replace(" Nuovo@ACME.test ")
         delegate = made["delegate"]
         self.assertEqual(
             (delegate["email"], delegate["status"], delegate["role"], delegate["companyId"]),
-            (EMAIL, "INVITED", "COMPANY", str(self.company.id)),
+            (EMAIL, "ACTIVE", "COMPANY", str(self.company.id)),
         )
-        self.assertEqual(mail.outbox[-1].to, [EMAIL])
-        self.assertIn("/invito#token=", mail.outbox[-1].body)
-        self.assertEqual(self.lookup(token_in_the_last_email()).json()["companyName"], "Acme")
+        self.assertTrue(delegate["mustChangePassword"])
+        response = Browser().sign_in(EMAIL, self.temporary)
+        self.assert_problem(response, 403, "PASSWORD_CHANGE_REQUIRED")
 
     def test_the_previous_one_loses_every_access_at_once(self):
         browser = Browser()
@@ -66,10 +70,6 @@ class ReplacementTests(DelegateTestCase):
         self.assertEqual(Browser().sign_in(self.delegate.email, PASSWORD).status_code, 401)
         self.delegate.refresh_from_db()
         self.assertEqual(self.delegate.status, "DISABLED")
-        sent = len(mail.outbox)
-        body = {"email": self.delegate.email}
-        self.ok(None, "POST", "/api/auth/password-reset/request", body, 202)
-        self.assertEqual(len(mail.outbox), sent)
         listed = self.ok(self.admin, "GET", f"/api/users?q={self.delegate.email}")["items"]
         self.assertEqual((listed[0]["status"], listed[0]["companyId"]), ("DISABLED", None))
 
@@ -77,26 +77,32 @@ class ReplacementTests(DelegateTestCase):
         self.replace()
         base = f"/api/users/{self.delegate.id}"
         self.refused(self.admin, "POST", base + "/reactivate", 409, "DELEGATE_REPLACED")
-        self.refused(self.admin, "POST", base + "/invitation", 409, "USER_DEACTIVATED")
+        self.refused(self.admin, "POST", base + "/temporary-password", 409, "USER_DEACTIVATED")
         made = self.ok(self.admin, "POST", base + "/deactivate", {})
         self.assertEqual(made["status"], "DISABLED")
         self.assertEqual(self.replace(self.delegate.email, 409)["code"], "EMAIL_ALREADY_USED")
         self.delegate.refresh_from_db()
         self.assertEqual(self.delegate.status, "DISABLED")
 
-    def test_an_invited_one_is_deleted_with_the_link(self):
+    def test_one_who_never_signed_in_is_deleted_and_the_email_is_free(self):
         first = self.replace()["delegate"]["id"]
-        old_link = token_in_the_last_email()
+        old = self.temporary
         made = self.replace("terzo@acme.test")
         self.assertNotEqual(made["delegate"]["id"], first)
         self.assertFalse(User.objects.filter(email=EMAIL).exists())
-        self.assertFalse(OneTimeToken.objects.filter(user_id=first).exists())
-        for response in (self.lookup(old_link), self.accept(old_link)):
-            self.assert_problem(response, 422, "TOKEN_INVALID")
-        self.assertEqual(self.accept(token_in_the_last_email()).status_code, 204)
+        self.assert_problem(self.first_password(temporary=old), 401, "INVALID_CREDENTIALS")
+        self.assertEqual(self.first_password("terzo@acme.test").status_code, 200)
+        self.replace()  # The first email again.
+
+    def test_one_who_signed_in_is_kept_also_with_a_temporary_password(self):
+        self.tokens_for(self.delegate, Browser())
+        path = f"/api/users/{self.delegate.id}/temporary-password"
+        self.ok(self.admin, "POST", path)
+        self.replace()
+        self.delegate.refresh_from_db()
+        self.assertEqual(self.delegate.status, "DISABLED")
 
     def test_an_email_already_used_changes_nothing(self):
-        sent = len(mail.outbox)
         users = User.objects.count()
         for email in (
             self.delegate.email,
@@ -114,7 +120,6 @@ class ReplacementTests(DelegateTestCase):
             (self.company.delegate_id, self.delegate.status, User.objects.count()),
             (self.delegate.pk, "ACTIVE", users),
         )
-        self.assertEqual(len(mail.outbox), sent)
 
     def test_bad_requests(self):
         for body, field in (
@@ -169,12 +174,14 @@ class CompanyContinuityTests(DelegateTestCase):
         )
         Feedback.objects.create(internship=self.active, author=self.delegate, text="Prima")
 
-    def test_nobody_acts_until_the_new_one_accepts(self):
+    def test_nobody_acts_until_the_new_one_chooses_a_password(self):
         former = self.bearer(self.delegate)
         self.replace()
         path = f"/api/internships/{self.waiting.id}/approve"
         self.assertEqual(Browser().request("POST", path, headers=former).status_code, 401)
-        self.assertEqual(Browser().sign_in(EMAIL, NEW_PASSWORD).status_code, 401)
+        self.assert_problem(
+            Browser().sign_in(EMAIL, self.temporary), 403, "PASSWORD_CHANGE_REQUIRED"
+        )
 
     def test_the_new_one_finds_everything_of_the_company(self):
         self.replace()

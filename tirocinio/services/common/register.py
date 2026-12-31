@@ -17,9 +17,6 @@ from tirocinio.services.common import internships, lookups
 ITALY = ZoneInfo("Europe/Rome")
 
 
-MAX_NOTIFICATIONS = 50
-
-
 def read_register(user: User, internship_id: str) -> tuple[Internship, list[RegisterEntry]]:
     """The entries come from a single read, so the totals computed from them agree."""
     found = lookups.get(lookups.visible_internships(user), internship_id)
@@ -121,9 +118,24 @@ def delete_entry(user: User, internship_id: str, entry_id: str) -> None:
     entry.delete()
 
 
-def notifications_of(user: User) -> list[Notification]:
-    found = Notification.objects.select_related("offer", "offer__company").filter(user=user)
-    return list(found.order_by("-created_at", "pk")[:MAX_NOTIFICATIONS])
+def notifications_of(
+    user: User, read: bool | None, query: lookups.PageQuery
+) -> lookups.Page[Notification]:
+    """The user's own ones, from the newest."""
+    found = Notification.objects.select_related(
+        "offer", "offer__company", "company", "professor"
+    ).filter(user=user)
+    if read is not None:
+        found = found.filter(read_at__isnull=not read)
+    return lookups.page_of(found, query, {}, ("-created_at",))
+
+
+def unread_count(user: User) -> int:
+    return Notification.objects.filter(user=user, read_at__isnull=True).count()
+
+
+def mark_all_read(user: User) -> None:
+    Notification.objects.filter(user=user, read_at__isnull=True).update(read_at=timezone.now())
 
 
 def mark_read(user: User, notification_id: str) -> None:

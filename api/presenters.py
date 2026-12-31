@@ -9,6 +9,7 @@ from api.schemas import common as common_schemas
 from tirocinio import models
 from tirocinio.services.common import internships as internships_services
 from tirocinio.services.common import lookups as lookups_services
+from tirocinio.services.common import temporary_passwords
 
 
 def page[T](found: lookups_services.Page, present: Callable[[Any], T]) -> common_schemas.Page[T]:
@@ -47,6 +48,18 @@ def managed_user(row: models.User) -> admin_schemas.ManagedUser:
         company_id=_company_id(row),
         status=row.status,
         student_number=profile.student_number if profile else None,
+        must_change_password=row.must_change_password,
+        temporary_password_expires_at=row.temporary_password_expires_at,
+    )
+
+
+def user_with_password(
+    row: models.User, credential: temporary_passwords.Credential
+) -> admin_schemas.UserWithPassword:
+    return admin_schemas.UserWithPassword(
+        user=managed_user(row),
+        temporary_password=credential.password,
+        expires_at=credential.expires_at,
     )
 
 
@@ -73,6 +86,16 @@ def company(row: models.Company) -> admin_schemas.CompanyOutput:
         description=row.description,
         agreement_status=row.agreement_status,
         delegate=managed_user(row.delegate),
+    )
+
+
+def company_with_password(
+    row: models.Company, credential: temporary_passwords.Credential
+) -> admin_schemas.CompanyWithPassword:
+    return admin_schemas.CompanyWithPassword(
+        company=company(row),
+        temporary_password=credential.password,
+        expires_at=credential.expires_at,
     )
 
 
@@ -192,12 +215,14 @@ def register(
 
 
 def notification(row: models.Notification) -> common_schemas.NotificationOutput:
+    about_company = row.company or (row.offer.company if row.offer else None)
     return common_schemas.NotificationOutput(
         id=row.id,
         type=row.type,
         internship_id=row.internship_id,
         offer_title=row.offer.title if row.offer else None,
-        company_name=row.offer.company.name if row.offer else None,
+        company_name=about_company.name if about_company else None,
+        professor=person(row.professor) if row.professor else None,
         created_at=row.created_at,
         read_at=row.read_at,
     )

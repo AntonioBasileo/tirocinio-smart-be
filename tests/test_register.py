@@ -487,7 +487,7 @@ class InactiveInternshipTests(RegisterTestCase):
 
 class HoursNotificationTests(RegisterTestCase):
     def notifications(self):
-        return self.ok(self.student, "GET", "/api/notifications")
+        return self.ok(self.student, "GET", "/api/notifications")["items"]
 
     def test_once_when_the_logged_hours_reach_the_required_ones(self):
         self.add("09:00", "12:00")
@@ -502,7 +502,7 @@ class HoursNotificationTests(RegisterTestCase):
         self.ok(self.student, "DELETE", f"{self.entries}/{last['id']}", status=204)
         self.add("13:00", "16:00")
         self.assertEqual(len(self.notifications()), 1)
-        self.assertEqual(self.ok(self.professor, "GET", "/api/notifications"), [])
+        self.assertEqual(self.ok(self.professor, "GET", "/api/notifications")["items"], [])
 
     def test_reached_by_changing_an_entry(self):
         entry = self.add("09:00", "10:00")
@@ -518,15 +518,6 @@ class HoursNotificationTests(RegisterTestCase):
         self.assertIsNotNone(read_at)
         self.ok(self.student, "POST", path, status=204)
         self.assertEqual(self.notifications()[0]["readAt"], read_at)
-
-    def test_at_most_50_the_newest_first(self):
-        for hour in range(51):
-            with frozen_at(datetime(2026, 1, 1 + hour // 24, hour % 24, tzinfo=UTC)):
-                Notification.objects.create(user=self.student, type="HOURS_REACHED")
-        found = self.notifications()
-        self.assertEqual(len(found), 50)
-        times = [n["createdAt"] for n in found]
-        self.assertEqual(times, sorted(times, reverse=True))
 
 
 class FeedbackTests(WorldTestCase):

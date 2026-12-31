@@ -5,15 +5,10 @@ and the replacement of a delegate lock the company before the delegate.
 """
 
 import logging
-import secrets
-from datetime import timedelta
+from collections.abc import Iterable
 from typing import Any
-from urllib.parse import quote
 from uuid import UUID
 
-from django.conf import settings
-from django.contrib.auth.hashers import make_password
-from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
@@ -25,8 +20,6 @@ from tirocinio.models import (
     Internship,
     InternshipHoursSettings,
     Notification,
-    OneTimeToken,
-    PendingRegistration,
     Proposal,
     RegisterEntry,
     Role,
@@ -34,16 +27,10 @@ from tirocinio.models import (
     User,
 )
 from tirocinio.rules import RuleViolation
-from tirocinio.services.common import accounts, catalog, internships, lookups
+from tirocinio.services.common import accounts, catalog, internships, lookups, temporary_passwords
 from tirocinio.throttle import reset_attempts
 
 logger = logging.getLogger(__name__)
-
-
-INVITATION_LIFETIME = timedelta(days=7)
-
-
-MAX_INVITATION_EMAILS = 3  # Resends per recipient, every window.
 
 
 USER_SORT = {
@@ -68,104 +55,104 @@ def list_users(role: str | None, query: lookups.PageQuery) -> lookups.Page[User]
     return lookups.page_of(users, query, USER_SORT, ("last_name", "first_name"))
 
 
-def _issue_invitation(user: User) -> str:
-    """Only the last link works."""
-    token = secrets.token_urlsafe(32)
-    OneTimeToken.objects.filter(user=user, purpose=OneTimeToken.Purpose.INVITATION).delete()
-    OneTimeToken.objects.create(
-        user=user,
-        purpose=OneTimeToken.Purpose.INVITATION,
-        token_hash=accounts.checksum(token),
-        expires_at=timezone.now() + INVITATION_LIFETIME,
-    )
-    return token
-
-
-def new_invited_user(email: str, first_name: str, last_name: str, role: str) -> tuple[User, str]:
-    """An account without password and the token of its invitation. Call it in a transaction."""
+def _new_user(email: str, first_name: str, last_name: str, role: str) -> User:
+    """An account still without a password. Call it in a transaction."""
     email = email.strip().lower()
     if User.objects.filter(email=email).exists():
         raise RuleViolation("EMAIL_ALREADY_USED", "email")
     try:
         with transaction.atomic():
-            user = User.objects.create_user(
+            return User.objects.create_user(
                 email, role=role, first_name=first_name, last_name=last_name
             )
     except IntegrityError:  # Created meanwhile.
         raise RuleViolation("EMAIL_ALREADY_USED", "email") from None
-    return user, _issue_invitation(user)
+
+
+def _number_taken(student_number: str) -> bool:
+    return StudentProfile.objects.filter(student_number=student_number).exists()
+
+
+def _new_profile(
+    user: User,
+    student_number: str,
+    degree_level: str,
+    hard_skills: list[str],
+    soft_skills: list[str],
+    professor_id: UUID | None,
+) -> None:
+    professor = None
+    if professor_id is not None:
+        # Locked, so that it is not deactivated while the student is given to it.
+        professor = internships.professors().select_for_update().filter(pk=professor_id).first()
+        if professor is None:
+            raise RuleViolation("VALIDATION_ERROR", "professorId")
+    if _number_taken(student_number):
+        raise RuleViolation("STUDENT_NUMBER_TAKEN", "studentNumber")
+    try:
+        with transaction.atomic():
+            StudentProfile.objects.create(
+                user=user,
+                student_number=student_number,
+                degree_level=degree_level,
+                hard_skills=catalog.clean_skills(hard_skills),
+                soft_skills=catalog.clean_skills(soft_skills),
+                professor=professor,
+            )
+    except IntegrityError:  # Created meanwhile.
+        raise RuleViolation("STUDENT_NUMBER_TAKEN", "studentNumber") from None
 
 
 @transaction.atomic
-def invite(email: str, first_name: str, last_name: str, role: str) -> tuple[User, str]:
-    return new_invited_user(email, first_name, last_name, role)
+def create_user(
+    email: str,
+    first_name: str,
+    last_name: str,
+    role: str,
+    profile: dict[str, Any] | None = None,
+) -> tuple[User, temporary_passwords.Credential]:
+    """A professor, an administrator or a student with their profile. The temporary password is
+    for the administrator to hand over."""
+    user = _new_user(email, first_name, last_name, role)
+    if role == Role.STUDENT:
+        _new_profile(user, **profile)
+    credential = temporary_passwords.issue(user)
+    return managed_users().get(pk=user.pk), credential
+
+
+def _notify(recipients: Iterable[UUID], kind: Notification.Type, **about: Any) -> None:
+    """Call it in the transaction of what it tells about."""
+    Notification.objects.bulk_create(
+        Notification(user_id=recipient, type=kind, **about) for recipient in recipients
+    )
+
+
+def _other_administrators(admin: User) -> QuerySet:
+    active = User.objects.filter(role=Role.ADMIN, status=User.Status.ACTIVE)
+    return active.exclude(pk=admin.pk).values_list("pk", flat=True)
+
+
+def _issue_for_existing(admin: User, user: User) -> temporary_passwords.Credential:
+    credential = temporary_passwords.issue(user)
+    _notify([user.pk], Notification.Type.PASSWORD_RESET_BY_ADMIN)
+    # Who was refused for too many attempts can use the new password at once, from any network.
+    # The limit of an address over all the accounts stays.
+    reset_attempts(f"user:{user.pk}")
+    logger.warning("Temporary password for user %s set by administrator %s", user.pk, admin.pk)
+    return credential
 
 
 @transaction.atomic
-def reinvite(user_id: str) -> tuple[str, str]:
-    """A new link for who has not accepted yet: the address and the token."""
-    users = User.objects.select_for_update().exclude(role=Role.STUDENT)
-    user = lookups.get(users, user_id)
-    if user.status == User.Status.ACTIVE:
-        raise RuleViolation("INVITATION_ALREADY_ACCEPTED")
+def reset_password(admin: User, user_id: str) -> tuple[User, temporary_passwords.Credential]:
+    """For who forgot the password: the old one stops working and every sign-in ends."""
+    _lock_administrators(admin)
+    user = lookups.get(User.objects.select_for_update(), user_id)
+    if user.pk == admin.pk:
+        raise RuleViolation("CANNOT_RESET_SELF")
     if user.status == User.Status.DISABLED:
         raise RuleViolation("USER_DEACTIVATED")
-    accounts.limit(f"invitation-email:{user.pk}", MAX_INVITATION_EMAILS)
-    return user.email, _issue_invitation(user)
-
-
-def _send(kind: str, email: str, subject: str, text: str) -> None:
-    """Run after the answer, so after the commit. Only the type of an error is logged: the message
-    of a mail error holds the address."""
-    try:
-        send_mail(subject, text, None, [email])
-    except Exception as error:
-        logger.error("%s email not sent: %s", kind, type(error).__name__)
-
-
-def _link(token: str) -> str:
-    return f"{settings.FRONTEND_URL}/invito#token={quote(token, safe='')}"
-
-
-# The texts are fixed: nothing typed by anyone goes into them.
-def send_invitation(email: str, token: str) -> None:
-    _send(
-        "Invitation",
-        email,
-        "Invito a Tirocinio Smart",
-        "Sei stato invitato su Tirocinio Smart. Per attivare l'account apri questo link, "
-        f"valido 7 giorni:\n\n{_link(token)}",
-    )
-
-
-def send_reactivation(email: str, token: str) -> None:
-    _send(
-        "Reactivation",
-        email,
-        "Il tuo account Tirocinio Smart è stato riattivato",
-        "Il tuo account è stato riattivato. Per usarlo scegli una nuova password con questo link, "
-        f"valido 7 giorni:\n\n{_link(token)}",
-    )
-
-
-def send_deactivation(email: str) -> None:
-    _send(
-        "Deactivation",
-        email,
-        "Tirocinio Smart: account disattivato",
-        "Il tuo account su Tirocinio Smart è stato disattivato. Se non te lo aspettavi, "
-        "contatta l'ateneo.",
-    )
-
-
-def send_delegate_revocation(email: str) -> None:
-    _send(
-        "Delegate revocation",
-        email,
-        "Tirocinio Smart: non sei più il delegato",
-        "Il tuo accesso come delegato aziendale su Tirocinio Smart è stato revocato. Se non te lo "
-        "aspettavi, contatta l'ateneo.",
-    )
+    credential = _issue_for_existing(admin, user)
+    return managed_users().get(pk=user.pk), credential
 
 
 def _lock_administrators(admin: User) -> None:
@@ -176,8 +163,9 @@ def _lock_administrators(admin: User) -> None:
         raise RuleViolation("FORBIDDEN")
 
 
-def _hand_over(professor: User, replacement_id: UUID | None) -> None:
-    """Moves the students of a professor, and their open internships, to another one."""
+def _hand_over(professor: User, replacement_id: UUID | None) -> set[UUID]:
+    """Moves the students of a professor, and their open internships, to another one. Returns
+    those students."""
     profiles = StudentProfile.objects.filter(professor=professor)
     internships = Internship.objects.filter(
         professor=professor, status__in=Internship.OPEN_STATUSES
@@ -190,21 +178,22 @@ def _hand_over(professor: User, replacement_id: UUID | None) -> None:
     followed = list(profiles.select_for_update())
     open_ones = list(internships.select_for_update())
     if not (followed or open_ones):
-        return
+        return set()
     if replacement_id is None:
         raise RuleViolation("REPLACEMENT_PROFESSOR_REQUIRED")
     if not replacement:
         raise RuleViolation("VALIDATION_ERROR", "replacementProfessorId")
     profiles.update(professor_id=replacement_id)
     internships.update(professor_id=replacement_id)
+    return {row.user_id for row in followed} | {row.student_id for row in open_ones}
 
 
 @transaction.atomic
-def deactivate(admin: User, user_id: str, replacement_id: UUID | None) -> tuple[User, str | None]:
+def deactivate(admin: User, user_id: str, replacement_id: UUID | None) -> User:
     """Ends every sign-in and token of a professor or administrator. Safe to repeat.
 
-    Also returns the address to warn: that of a professor deactivated now, who could otherwise be
-    replaced by an account of somebody else without knowing."""
+    The deactivation of a professor is told to the students handed over, to who takes them over
+    and to the other administrators, so that it does not go unnoticed."""
     _lock_administrators(admin)
     user = lookups.get(User.objects.select_for_update(), user_id)
     if user.pk == admin.pk:
@@ -214,44 +203,43 @@ def deactivate(admin: User, user_id: str, replacement_id: UUID | None) -> tuple[
     # A replaced delegate is already deactivated.
     if user.role == Role.COMPANY and user.status != User.Status.DISABLED:
         raise RuleViolation("DELEGATE_CANNOT_BE_DEACTIVATED")
-    warned = None
     if user.status != User.Status.DISABLED:
-        if user.role == Role.PROFESSOR:
-            _hand_over(user, replacement_id)
+        students = _hand_over(user, replacement_id) if user.role == Role.PROFESSOR else set()
         user.status = User.Status.DISABLED
         user.save(update_fields=["status"])  # Signs the user out everywhere.
-        user.one_time_tokens.all().delete()
         if user.role == Role.PROFESSOR:
-            warned = user.email
-    return managed_users().get(pk=user.pk), warned
+            if students:
+                _notify(students, Notification.Type.PROFESSOR_CHANGED, professor_id=replacement_id)
+                _notify([replacement_id], Notification.Type.STUDENTS_ASSIGNED, professor=user)
+            others = _other_administrators(admin)
+            _notify(others, Notification.Type.PROFESSOR_DEACTIVATED, professor=user)
+            _notify([user.pk], Notification.Type.ACCOUNT_DEACTIVATED)
+    return managed_users().get(pk=user.pk)
 
 
 def retire_delegate(user: User) -> None:
-    """Takes every access from a replaced delegate. One who never accepted the invitation is
-    deleted, and the email is free again. Otherwise the account stays: it signs the feedback."""
-    if user.status == User.Status.INVITED:
-        user.delete()  # With its invitation.
+    """Takes every access from a replaced delegate. One who never signed in is deleted, and the
+    email is free again. Otherwise the account stays: it signs the feedback."""
+    if user.must_change_password and user.last_login is None:
+        user.delete()
         return
     user.status = User.Status.DISABLED
     user.save(update_fields=["status"])  # Signs the user out everywhere.
-    user.one_time_tokens.all().delete()
 
 
 @transaction.atomic
-def reactivate(admin: User, user_id: str) -> tuple[User, str]:
-    """Back to INVITED, without a password: a new one is chosen with the link sent by email. Also
-    returns the token of the link."""
+def reactivate(admin: User, user_id: str) -> tuple[User, temporary_passwords.Credential]:
+    """Active again, with a temporary password: whoever knew the old one cannot use it."""
     _lock_administrators(admin)
     user = lookups.get(User.objects.select_for_update(), user_id)
     if user.status != User.Status.DISABLED:
         raise RuleViolation("USER_NOT_DEACTIVATED")
     if user.role == Role.COMPANY and not Company.objects.filter(delegate=user).exists():
         raise RuleViolation("DELEGATE_REPLACED")  # It would be a company account of none.
-    # The old password goes: whoever knew it when the account was deactivated cannot use it.
-    User.objects.filter(pk=user.pk).update(status=User.Status.INVITED, password=make_password(None))
-    user.one_time_tokens.all().delete()
-    token = _issue_invitation(user)
-    return managed_users().get(pk=user.pk), token
+    user.status = User.Status.ACTIVE
+    user.save(update_fields=["status"])
+    credential = _issue_for_existing(admin, user)
+    return managed_users().get(pk=user.pk), credential
 
 
 @transaction.atomic
@@ -277,13 +265,10 @@ def erase_student(admin: User, user_id: str, confirm_email: str) -> None:
     internships.delete()
     Proposal.objects.filter(student=user).delete()
     StudentProfile.objects.filter(user=user).delete()
-    PendingRegistration.objects.filter(email=user.email).delete()
     for model in (get_grant_model(), get_refresh_token_model(), get_access_token_model()):
         model.objects.filter(user=user).delete()
     reset_attempts(f"user:{user.pk}")
-    reset_attempts(f"reset-email:user:{user.pk}")
-    reset_attempts(f"password:{user.pk}")
-    user.delete()  # With its sign-ins and email tokens.
+    user.delete()  # With its sign-ins.
     logger.warning("A student has been erased by administrator %s", admin.pk)
 
 
@@ -324,26 +309,33 @@ def normalize_vat_number(value: str) -> str:
 
 
 @transaction.atomic
-def create_company(data: dict[str, Any], delegate: dict[str, str]) -> tuple[Company, str]:
-    """The company, born with an active agreement, and the invitation of its delegate."""
+def create_company(
+    data: dict[str, Any], delegate: dict[str, str]
+) -> tuple[Company, temporary_passwords.Credential]:
+    """The company, born with an active agreement, and the account of its delegate."""
     data["vat_number"] = normalize_vat_number(data["vat_number"])
     if Company.objects.filter(vat_number=data["vat_number"]).exists():
         raise RuleViolation("VAT_NUMBER_ALREADY_USED", "vatNumber")
-    user, token = new_invited_user(role=Role.COMPANY, **delegate)
+    user = _new_user(role=Role.COMPANY, **delegate)
+    credential = temporary_passwords.issue(user)
     try:
         with transaction.atomic():
             company = Company.objects.create(delegate=user, **data)
     except IntegrityError:  # Created meanwhile.
         raise RuleViolation("VAT_NUMBER_ALREADY_USED", "vatNumber") from None
-    return company, token
+    return company, credential
 
 
 @transaction.atomic
-def replace_delegate(company_id: str, delegate: dict[str, str]) -> tuple[Company, str, str]:
-    """Invites a new delegate of the company, and takes every access from the previous one. The new
+def replace_delegate(
+    admin: User, company_id: str, delegate: dict[str, str]
+) -> tuple[Company, temporary_passwords.Credential]:
+    """Gives the company a new delegate, and takes every access from the previous one. The new
     one needs an email that no account has.
 
-    Also returns the token of the invitation and the address of the previous delegate, to warn."""
+    Who has to do with the company through an open internship, and the other administrators, are
+    told: the previous delegate cannot sign in any more, so nothing would reach them."""
+    _lock_administrators(admin)  # Users are locked first.
     company_pk = lookups.uuid_of(company_id, Company)
     previous_id = Company.objects.values_list("delegate_id", flat=True).get(pk=company_pk)
     # The company first, then the delegate: the same order as the writes of the delegate.
@@ -351,12 +343,23 @@ def replace_delegate(company_id: str, delegate: dict[str, str]) -> tuple[Company
     if company.delegate_id != previous_id:
         raise RuleViolation("DELEGATE_REPLACED")  # By another request, meanwhile.
     previous = User.objects.select_for_update().get(pk=previous_id)
-    user, token = new_invited_user(role=Role.COMPANY, **delegate)
+    user = _new_user(role=Role.COMPANY, **delegate)
+    credential = temporary_passwords.issue(user)
     company.delegate = user
     company.save(update_fields=["delegate"])
-    previous_email = previous.email  # Read before the account may be deleted.
     retire_delegate(previous)
-    return companies().get(pk=company.pk), token, previous_email
+    open_ones = Internship.objects.filter(
+        offer__company=company, status__in=Internship.OPEN_STATUSES
+    )
+    students = set(open_ones.values_list("student_id", flat=True))
+    # Their professor now, never the one recorded in the internship.
+    followers = StudentProfile.objects.filter(
+        user_id__in=students, professor__status=User.Status.ACTIVE
+    )
+    recipients = students | set(followers.values_list("professor_id", flat=True))
+    recipients |= set(_other_administrators(admin))
+    _notify(recipients, Notification.Type.DELEGATE_REPLACED, company=company)
+    return companies().get(pk=company.pk), credential
 
 
 @transaction.atomic

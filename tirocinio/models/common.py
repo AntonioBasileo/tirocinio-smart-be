@@ -44,7 +44,7 @@ class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
         if not email:
             raise ValueError("The email is required")
         user = self.model(email=email.strip().lower(), **fields)
-        user.set_password(password)  # None gives an unusable password (invited users).
+        user.set_password(password)  # None gives an unusable password.
         user.save(using=self._db)
         return user
 
@@ -59,7 +59,6 @@ class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
 
 class User(UUIDModel, AbstractBaseUser, PermissionsMixin):
     class Status(models.TextChoices):
-        INVITED = "INVITED"
         ACTIVE = "ACTIVE"
         DISABLED = "DISABLED"  # Deactivated by an administrator (tirocinio.services.admin).
 
@@ -67,9 +66,12 @@ class User(UUIDModel, AbstractBaseUser, PermissionsMixin):
     first_name = models.CharField(max_length=100)
     last_name = models.CharField(max_length=100)
     role = models.CharField(max_length=16, choices=Role)
-    status = models.CharField(max_length=16, choices=Status, default=Status.INVITED)
+    status = models.CharField(max_length=16, choices=Status, default=Status.ACTIVE)
     # Every sign-in, code and token records it: raising it ends them (services.common.accounts).
     session_epoch = models.PositiveIntegerField(default=0, editable=False)
+    # Set while the password is a temporary one given by an administrator, null once its owner has
+    # chosen it (services.common.temporary_passwords).
+    temporary_password_expires_at = models.DateTimeField(null=True, blank=True, editable=False)
 
     objects = UserManager()
 
@@ -80,27 +82,62 @@ class User(UUIDModel, AbstractBaseUser, PermissionsMixin):
     def is_active(self) -> bool:
         return self.status == self.Status.ACTIVE
 
+    @property
+    def must_change_password(self) -> bool:
+        return self.temporary_password_expires_at is not None
+
+    @property
+    def can_sign_in(self) -> bool:
+        """Whether the user may have cookies, codes and tokens."""
+        return self.is_active and not self.must_change_password
+
+    @classmethod
+    def from_db(cls, db: str | None, field_names: Any, values: Any) -> User:
+        user = super().from_db(db, field_names, values)
+        user._stored_password = user.__dict__.get("password")
+        return user
+
+    def refresh_from_db(self, using: str | None = None, fields: Any = None, **kwargs: Any) -> None:
+        """Also how Django reads a deferred field."""
+        fields = None if fields is None else list(fields)
+        super().refresh_from_db(using, fields, **kwargs)
+        if fields is None or "password" in fields:
+            self._stored_password = self.__dict__.get("password")
+
     def save(self, *args: Any, **kwargs: Any) -> None:
-        """A deactivation or a new password signs the user out everywhere."""
+        """A deactivation or a new password signs the user out everywhere. A new password is no
+        longer a temporary one."""
         adding = self._state.adding
         self.email = self.email.strip().lower()
         # Set by set_password(), not by the upgrade of the hash at sign-in.
         new_password = not adding and self._password is not None
         ends_sign_ins = new_password or (not adding and not self.is_active)
+        if new_password:
+            self.temporary_password_expires_at = None
+            if (update_fields := kwargs.get("update_fields")) is not None:
+                kwargs["update_fields"] = {*update_fields, "temporary_password_expires_at"}
         if not (adding or args or kwargs.get("update_fields") or kwargs.get("force_insert")):
-            # An instance read before a sign-out must not write the old epoch back.
+            # An instance read before a sign-out, or before a temporary password was given, must
+            # not write the old values back.
+            kept = {"session_epoch"}
+            if not new_password:
+                kept.add("temporary_password_expires_at")
+                # Unchanged since it was read, so maybe no longer the one in the database.
+                if self.__dict__.get("password") == getattr(self, "_stored_password", None):
+                    kept.add("password")
             deferred = self.get_deferred_fields()
             kwargs["update_fields"] = [
                 field.name
                 for field in self._meta.concrete_fields
                 if not field.primary_key
-                and field.name != "session_epoch"
+                and field.name not in kept
                 and field.attname not in deferred
             ]
         with transaction.atomic():
             super().save(*args, **kwargs)
-            if new_password:
-                self.one_time_tokens.filter(purpose=OneTimeToken.Purpose.PASSWORD_RESET).delete()
+            written = kwargs.get("update_fields")
+            if written is None or "password" in written:
+                self._stored_password = self.__dict__.get("password")
             if ends_sign_ins:
                 from tirocinio.services.common.accounts import (
                     sign_out_everywhere,  # It imports this module.
@@ -138,22 +175,6 @@ class StudentProfile(models.Model):
     professor = models.ForeignKey(
         User, null=True, blank=True, on_delete=models.PROTECT, related_name="followed_students"
     )
-
-
-class OneTimeToken(UUIDModel):
-    """Invitation and password reset tokens. Only the hash of a token is stored."""
-
-    class Purpose(models.TextChoices):
-        INVITATION = "INVITATION"
-        PASSWORD_RESET = "PASSWORD_RESET"  # noqa: S105  (a token purpose)
-
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="one_time_tokens")
-    purpose = models.CharField(max_length=16, choices=Purpose)
-    token_hash = models.CharField(max_length=64, unique=True)
-    # The epoch of the user when it was created: a password reset link ends with it.
-    session_epoch = models.PositiveIntegerField(default=0)
-    expires_at = models.DateTimeField()
-    used_at = models.DateTimeField(null=True, blank=True)
 
 
 class InternshipHoursSettings(models.Model):
@@ -292,12 +313,24 @@ class Notification(UUIDModel):
         # A waiting request was deleted: its offer closed or the agreement ended.
         INTERNSHIP_REQUEST_REMOVED = "INTERNSHIP_REQUEST_REMOVED"
         INTERNSHIP_INTERRUPTED = "INTERNSHIP_INTERRUPTED"
+        PASSWORD_RESET_BY_ADMIN = "PASSWORD_RESET_BY_ADMIN"  # noqa: S105
+        PROFESSOR_CHANGED = "PROFESSOR_CHANGED"  # To a student handed over.
+        STUDENTS_ASSIGNED = "STUDENTS_ASSIGNED"  # To the professor who takes over.
+        PROFESSOR_DEACTIVATED = "PROFESSOR_DEACTIVATED"  # To the other administrators.
+        ACCOUNT_DEACTIVATED = "ACCOUNT_DEACTIVATED"  # Read if the account is reactivated.
+        DELEGATE_REPLACED = "DELEGATE_REPLACED"
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="notifications")
     type = models.CharField(max_length=32, choices=Type)
     internship = models.ForeignKey(Internship, null=True, blank=True, on_delete=models.CASCADE)
     # For the text of the notifications about a request or an internship that ended.
     offer = models.ForeignKey(Offer, null=True, blank=True, on_delete=models.CASCADE)
+    # The professor the text names: the new one of a student, or the one deactivated. Never a
+    # student, so that erasing one leaves nothing about them in the notifications of others.
+    professor = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    )
+    company = models.ForeignKey(Company, null=True, blank=True, on_delete=models.CASCADE)
     created_at = models.DateTimeField(auto_now_add=True)
     read_at = models.DateTimeField(null=True, blank=True)
 
@@ -320,6 +353,8 @@ class LoginThrottle(models.Model):
     """Sign-in attempts of one address or account in the current window."""
 
     key = models.CharField(max_length=64, primary_key=True)  # SHA-256, no personal data.
+    # SHA-256 of the account the attempts are on, if any: to reset them from every network.
+    account = models.CharField(max_length=64, blank=True, default="", db_index=True)
     attempts = models.PositiveIntegerField(default=0)
     expires_at = models.DateTimeField(db_index=True)
 
