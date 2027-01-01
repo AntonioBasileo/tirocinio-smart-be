@@ -44,9 +44,9 @@ def free_port():
 
 
 class Script:
-    """The script under `shell`, started from another folder."""
+    """The script under `shell`, started from another folder, or as the Dockerfile does."""
 
-    def __init__(self, test, root, shell="/bin/sh", args=(), path=None, env=None):
+    def __init__(self, test, root, shell="/bin/sh", args=(), path=None, env=None, relative=False):
         elsewhere = root.parent / "elsewhere"
         elsewhere.mkdir(exist_ok=True)
         environment = {
@@ -55,8 +55,8 @@ class Script:
             **(SETTINGS if env is None else env),
         }
         self.process = subprocess.Popen(  # noqa: S603  (fixed shell and arguments)
-            [shell, str(root / "scripts" / "start.sh"), *args],
-            cwd=elsewhere,
+            [shell, "scripts/start.sh" if relative else str(root / "scripts" / "start.sh"), *args],
+            cwd=root if relative else elsewhere,
             env=environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -365,3 +365,20 @@ class CommandTests(ScriptTestCase):
         )
         self.assert_log(script, "INFO", "Application ended without a stop request, exit status 0")
         self.assertEqual("".join(script.out), "")  # The lines are on standard error.
+
+    def test_a_relative_path_ignores_cdpath(self):
+        decoy = Path(tempfile.mkdtemp(dir=self.folder))
+        (decoy / "scripts").mkdir()
+        record = self.folder / "started-in"
+        uvicorn = self.stub("uvicorn", f'pwd -P > "{record}"\n')
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                record.unlink(missing_ok=True)
+                script = self.start(
+                    shell=shell,
+                    relative=True,
+                    path=f"{uvicorn}:/usr/bin:/bin",
+                    env={**SETTINGS, "CDPATH": str(decoy)},
+                )
+                self.assertEqual(script.finish(), 0, script.output())
+                self.assertEqual(record.read_text(), f"{self.root}\n", script.output())

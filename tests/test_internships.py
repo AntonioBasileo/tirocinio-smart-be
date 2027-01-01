@@ -9,6 +9,7 @@ from tirocinio_smart.models import (
     Notification,
     Offer,
     TraineeProfile,
+    User,
 )
 
 
@@ -112,6 +113,19 @@ class StateTests(WorldTestCase):
         self.host_organization.save()
         refused("OFFER_NOT_AVAILABLE", user=self.other_trainee)
         self.assertEqual(Internship.objects.count(), 1)
+
+    def test_which_refusal_comes_first(self):
+        def refused(code, offer, user=None):
+            body = {"offerId": str(offer.id)}
+            self.refused(user or self.trainee, "POST", "/api/internships", 409, code, body)
+
+        closed = make_offer(self.host_organization, status="CLOSED")
+        lonely = make_trainee("s3@studenti.ente.test", "0512100003")
+        refused("PROMOTER_TUTOR_REQUIRED", closed, lonely)
+        self.request()
+        refused("OFFER_NOT_AVAILABLE", closed)
+        User.objects.filter(pk=self.promoter_tutor.pk).update(status="DISABLED")
+        refused("PROMOTER_TUTOR_REQUIRED", self.offer)
 
     def test_no_approval_with_a_closed_offer_or_without_agreement(self):
         waiting = self.internship("PENDING_HOST")

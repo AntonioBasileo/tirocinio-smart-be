@@ -252,7 +252,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
 ```
 
 - La collazione `utf8mb4_0900_ai_ci` non distingue maiuscole e accenti: vale per ricerche, email e
-  matricole uniche. Le tabelle prendono quella del database.
+  codici tirocinante unici. Le tabelle prendono quella del database.
 - `DB_HOST=localhost` con PyMySQL è una connessione TCP o socket secondo il server: l'host nel `GRANT` deve
   corrispondere a quello da cui il server vede arrivare il client (`localhost` o `127.0.0.1`).
 - `CREATE`, `ALTER`, `INDEX`, `DROP` e `REFERENCES` servono solo a `migrate`: in produzione si possono

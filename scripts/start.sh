@@ -5,7 +5,7 @@
 # Arguments are passed to uvicorn, and win over the options below.
 set -eu
 
-cd "$(dirname "$0")/.."
+CDPATH= cd -- "$(dirname -- "$0")/.."
 
 # The format of the application's logs (config/settings.py), without milliseconds.
 log() {
