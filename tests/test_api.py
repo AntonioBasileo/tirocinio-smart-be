@@ -28,6 +28,9 @@ EXPECTED_PUBLIC = {
     ("GET", "/api/oauth/authorize"),
     ("POST", "/api/oauth/token"),
     ("POST", "/api/oauth/revoke_token"),
+    # The probes of the platform (decision of the user).
+    ("GET", "/health/live"),
+    ("GET", "/health/ready"),
 }
 
 # The sign-up, the invitations and the recovery by email: none of it exists any more.
@@ -218,6 +221,14 @@ class InterceptorTests(OAuthTestCase):
             ("OPTIONS", "/api/oauth/authorize"),
             ("GET", "/api/nothing"),
             ("GET", "/"),
+            ("GET", "/api/health/live"),
+            ("GET", "/api/health/ready"),
+            ("GET", "/health"),
+            ("GET", "/health/live/"),
+            ("GET", "/health/ready/"),
+            ("HEAD", "/health/live"),
+            ("OPTIONS", "/health/ready"),
+            ("POST", "/health/ready"),
         ):
             with self.subTest(method=method, path=path):
                 self.assertEqual(Browser().request(method, path).status_code, 401)

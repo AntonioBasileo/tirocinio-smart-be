@@ -9,6 +9,8 @@ from collections.abc import Iterable
 
 from fastapi import APIRouter
 
+from api.auth import LIVE_PATH, READY_PATH
+
 LOGGER = "uvicorn.access"
 HIDDEN = "{id}"
 
@@ -27,6 +29,9 @@ class RedactedPaths(logging.Filter):
             return False
         client, method, target, version, status = record.args
         path = str(target).partition("?")[0]
+        # The probes come every few seconds: only their failures are worth a line.
+        if path in (LIVE_PATH, READY_PATH) and int(status) < 400:
+            return False
         shown = "/".join(part if part in self.known else HIDDEN for part in path.split("/"))
         record.args = (client, method, shown, version, status)
         return True

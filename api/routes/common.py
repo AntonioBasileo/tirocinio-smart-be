@@ -15,8 +15,10 @@ from api.auth import (
     AUTHORIZE_PATH,
     COOKIE,
     FIRST_PASSWORD_PATH,
+    LIVE_PATH,
     LOGIN_PATH,
     LOGOUT_PATH,
+    READY_PATH,
     REVOKE_PATH,
     TOKEN_PATH,
     delete_login_cookie,
@@ -37,6 +39,7 @@ from api.schemas import common as common_schemas
 from tirocinio import models, oauth
 from tirocinio.services.common import accounts as accounts_services
 from tirocinio.services.common import catalog as catalog_services
+from tirocinio.services.common import health as health_services
 from tirocinio.services.common import internships as internships_services
 from tirocinio.services.common import lookups as lookups_services
 from tirocinio.services.common import register as register_services
@@ -44,6 +47,20 @@ from tirocinio.services.common import temporary_passwords
 
 public = APIRouter(route_class=DatabaseRoute)  # Reached without a token.
 router = protected_router()
+# The probes of the platform. `async`, unlike the others: they must answer also when every thread
+# is busy, and they do not use the ORM.
+health = APIRouter()
+
+
+@health.get(LIVE_PATH, status_code=204, response_class=Response)
+async def live() -> None:
+    """The process answers. Nothing else is looked at."""
+
+
+@health.get(READY_PATH, status_code=204, response_class=Response)
+async def readiness() -> Response:
+    """The process answers and so does the database."""
+    return Response(status_code=204) if await health_services.ready() else http_problem(503)
 
 
 async def _wait_for(email: str) -> None:

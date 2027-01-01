@@ -94,6 +94,29 @@ class FilterTests(SimpleTestCase):
                 line = self.shown(target)
                 self.assertEqual(line, f'127.0.0.1:5 - "GET {expected} HTTP/1.1" 200')
 
+    def test_only_the_successful_probes_are_hidden(self):
+        for path in ("/health/live", "/health/ready"):
+            for target in (path, path + "?from=probe"):
+                with self.subTest(target=target):
+                    for status in (200, 204, 399):
+                        self.assertEqual(self.written(LINE, "c", "GET", target, "1.1", status), [])
+                    for status in (400, 401, 500, 503):
+                        self.assertIn(
+                            f'{path} HTTP/1.1" {status}', self.shown(target, "GET", status)
+                        )
+        for other in (
+            "/api/health/live",  # Where the probes were: now a request like any other.
+            "/api/health/ready",
+            "/health",
+            "/health/live/",
+            "//health/live",
+            "/Health/live",
+            "/api/me",
+            "/x/health/live",
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(len(self.written(LINE, "c", "GET", other, "1.1", 204)), 1)
+
     def test_a_line_of_another_shape_is_dropped(self):
         path = f"/api/users/{STUDENT}"
         for message, args in (
@@ -154,6 +177,19 @@ class ServerTests(SimpleTestCase):
             server.wait()
             server.stdout.close()
             server.stderr.close()
+
+    def test_the_successful_probes_leave_no_line(self):
+        requests = (
+            ("GET", "/health/live"),
+            ("GET", "/health/ready"),
+            ("GET", "/health/live?from=probe"),
+            ("GET", "/api/me"),
+        )
+        statuses, out, err = self.serve(requests)
+        self.assertEqual(statuses, [204, 204, 204, 401], err)
+        lines = [line for line in out.splitlines() if " HTTP/1.1" in line]
+        self.assertEqual(len(lines), 1, out + err)
+        self.assertIn('"GET /api/me HTTP/1.1" 401', lines[0])
 
     def test_the_access_log_holds_nothing_of_who_was_searched(self):
         encoded = "".join(f"%{ord(c):02X}" for c in str(STUDENT))

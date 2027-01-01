@@ -16,6 +16,7 @@ HTTP_ERRORS = {
     413: ("PAYLOAD_TOO_LARGE", "La richiesta è troppo grande"),
     415: ("UNSUPPORTED_MEDIA_TYPE", "Formato della richiesta non ammesso"),
     500: ("INTERNAL_ERROR", "Si è verificato un errore. Riprova più tardi."),
+    503: ("SERVICE_UNAVAILABLE", "Servizio non disponibile"),
 }
 
 

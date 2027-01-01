@@ -21,6 +21,9 @@ AUTHORIZE_PATH = "/api/oauth/authorize"
 TOKEN_PATH = "/api/oauth/token"  # noqa: S105
 REVOKE_PATH = "/api/oauth/revoke_token"
 FIRST_PASSWORD_PATH = "/api/auth/first-password"  # noqa: S105
+# Outside /api, the only prefix the ingress forwards here: the probes stay inside the cluster.
+LIVE_PATH = "/health/live"
+READY_PATH = "/health/ready"
 
 # Any other request needs a token, even for a path that does not exist.
 PUBLIC = frozenset(
@@ -31,8 +34,13 @@ PUBLIC = frozenset(
         ("POST", TOKEN_PATH),
         ("POST", REVOKE_PATH),
         ("POST", FIRST_PASSWORD_PATH),
+        ("GET", LIVE_PATH),
+        ("GET", READY_PATH),
     }
 )
+# The probes: public, and they do not even look at a token, which would be searched in the
+# database: `live` must answer when the database does not.
+TOKENLESS = frozenset({("GET", LIVE_PATH), ("GET", READY_PATH)})
 # They act on the sign-in cookie, which the browser sends by itself: the origin must be declared.
 ORIGIN_REQUIRED = frozenset(
     {("POST", LOGIN_PATH), ("POST", LOGOUT_PATH), ("POST", FIRST_PASSWORD_PATH)}
@@ -119,7 +127,8 @@ class AuthMiddleware:
                 return
 
         scheme, _, token = headers.get("authorization", "").partition(" ")
-        token = token.strip() if scheme.lower() == "bearer" else ""
+        bearer = scheme.lower() == "bearer" and request not in TOKENLESS
+        token = token.strip() if bearer else ""
         user = await run_in_threadpool(_find_user, token) if token else None
         if user is None and request not in self.public:
             response = http_problem(401, headers={"WWW-Authenticate": "Bearer"})
