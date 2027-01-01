@@ -36,14 +36,15 @@ from api.routing import (
 )
 from api.schemas import common as common_schemas
 from api.security import SecuredRoute, authenticated, permit_all, roles_allowed
-from tirocinio import models, oauth
-from tirocinio.services.common import accounts as accounts_services
-from tirocinio.services.common import catalog as catalog_services
-from tirocinio.services.common import health as health_services
-from tirocinio.services.common import internships as internships_services
-from tirocinio.services.common import lookups as lookups_services
-from tirocinio.services.common import register as register_services
-from tirocinio.services.common import temporary_passwords
+from tirocinio_smart import models, oauth
+from tirocinio_smart.services.common import accounts as accounts_services
+from tirocinio_smart.services.common import app_settings as app_settings_services
+from tirocinio_smart.services.common import catalog as catalog_services
+from tirocinio_smart.services.common import health as health_services
+from tirocinio_smart.services.common import internships as internships_services
+from tirocinio_smart.services.common import lookups as lookups_services
+from tirocinio_smart.services.common import register as register_services
+from tirocinio_smart.services.common import temporary_passwords
 
 public = APIRouter(route_class=DatabaseRoute)  # No token in its documentation.
 router = protected_router()
@@ -90,6 +91,13 @@ def _wrong_credentials() -> ApiError:
 def _signed_in(request: Request, response: Response, user: models.User) -> common_schemas.User:
     set_login_cookie(response, accounts_services.start_login(user, request.cookies.get(COOKIE)))
     return presenters.user(user)
+
+
+@public.get("/api/app-config")
+@permit_all(read_token=False)
+def get_app_config() -> common_schemas.AppConfig:
+    """The features and rules of this installation, also for who has not signed in."""
+    return presenters.app_config(app_settings_services.current())
 
 
 @public.post(LOGIN_PATH, dependencies=[JSON])
@@ -240,13 +248,10 @@ def change_password(request: Request, change: common_schemas.PasswordChange) -> 
 def list_offers(
     request: Request,
     query: Paging,
-    degree_level: Annotated[models.DegreeLevel | None, Query(alias="degreeLevel")] = None,
-    company_id: Annotated[str | None, Query(alias="companyId")] = None,
+    host_organization_id: Annotated[str | None, Query(alias="hostOrganizationId")] = None,
     status: models.Offer.Status | None = None,
 ) -> common_schemas.Page[common_schemas.OfferOutput]:
-    found = catalog_services.list_offers(
-        request.state.user, query, degree_level, company_id, status
-    )
+    found = catalog_services.list_offers(request.state.user, query, host_organization_id, status)
     return presenters.page(found, presenters.offer)
 
 
@@ -259,30 +264,32 @@ def get_offer(request: Request, offer_id: str) -> common_schemas.OfferOutput:
 
 
 @router.get("/offers/{offer_id}/pending-requests")
-@roles_allowed(models.Role.COMPANY, models.Role.ADMIN)
+@roles_allowed(models.Role.HOST_TUTOR, models.Role.ADMIN)
 def offer_pending_requests(request: Request, offer_id: str) -> common_schemas.PendingRequests:
-    """For the confirmation before an offer is closed. A company only counts what it can see."""
+    """For the confirmation before an offer is closed. A host tutor counts only what they see."""
     offer = lookups_services.get(catalog_services.visible_offers(request.state.user), offer_id)
     count = catalog_services.pending_requests(request.state.user, offer=offer)
     return common_schemas.PendingRequests(count=count)
 
 
 @router.post("/offers", status_code=201, dependencies=[JSON])
-@roles_allowed(models.Role.COMPANY, models.Role.ADMIN)
+@roles_allowed(models.Role.HOST_TUTOR, models.Role.ADMIN)
 def create_offer(request: Request, body: common_schemas.OfferInput) -> common_schemas.OfferOutput:
-    data = body.model_dump(exclude={"company_id"})
+    data = body.model_dump(exclude={"host_tutor_id"})
     return presenters.offer(
-        catalog_services.create_offer(request.state.user, body.company_id, data)
+        catalog_services.create_offer(request.state.user, body.host_tutor_id, data)
     )
 
 
 @router.put("/offers/{offer_id}", dependencies=[JSON])
-@roles_allowed(models.Role.COMPANY, models.Role.ADMIN)
+@roles_allowed(models.Role.HOST_TUTOR, models.Role.ADMIN)
 def update_offer(
     request: Request, offer_id: str, body: common_schemas.OfferInput
 ) -> common_schemas.OfferOutput:
-    data = body.model_dump(exclude={"company_id"})
-    return presenters.offer(catalog_services.update_offer(request.state.user, offer_id, data))
+    data = body.model_dump(exclude={"host_tutor_id"})
+    return presenters.offer(
+        catalog_services.update_offer(request.state.user, offer_id, body.host_tutor_id, data)
+    )
 
 
 @router.get("/settings/internship-hours")
@@ -291,26 +298,30 @@ def get_default_hours() -> common_schemas.HourDefaultsOutput:
     return common_schemas.HourDefaultsOutput.model_validate(catalog_services.default_hours())
 
 
-@router.get("/professors")
-@roles_allowed(models.Role.STUDENT, models.Role.ADMIN)
-def list_professors(request: Request) -> list[common_schemas.Professor]:
+@router.get("/promoter-tutors")
+@roles_allowed(models.Role.TRAINEE, models.Role.ADMIN)
+def list_promoter_tutors(request: Request) -> list[common_schemas.PromoterTutor]:
     """The email, to tell apart people with the same name, only for the administrator."""
     with_email = request.state.user.role == models.Role.ADMIN
-    return [presenters.professor(user, with_email) for user in internships_services.professors()]
+    return [
+        presenters.promoter_tutor(user, with_email)
+        for user in internships_services.promoter_tutors()
+    ]
 
 
 @router.get("/proposals")
-@roles_allowed(models.Role.STUDENT, models.Role.PROFESSOR)
+@roles_allowed(models.Role.TRAINEE, models.Role.PROMOTER_TUTOR)
 def list_proposals(
     request: Request,
-    student_id: Annotated[str | None, Query(alias="studentId")] = None,
+    trainee_id: Annotated[str | None, Query(alias="traineeId")] = None,
 ) -> list[common_schemas.ProposalOutput]:
-    found = internships_services.list_proposals(request.state.user, student_id)
+    found = internships_services.list_proposals(request.state.user, trainee_id)
     return [presenters.proposal(row) for row in found]
 
 
 def no_recommendations() -> common_schemas.Recommendations:
     """The AI part is not developed yet."""
+    app_settings_services.require_feature("recommendations")
     return common_schemas.Recommendations(status="UNAVAILABLE", generated_at=None, items=[])
 
 
@@ -332,13 +343,13 @@ def get_internship(request: Request, internship_id: str) -> common_schemas.Inter
 
 
 @router.post("/internships/{internship_id}/approve")
-@roles_allowed(models.Role.PROFESSOR, models.Role.COMPANY)
+@roles_allowed(models.Role.PROMOTER_TUTOR, models.Role.HOST_TUTOR)
 def approve_internship(request: Request, internship_id: str) -> common_schemas.InternshipOutput:
     return presenters.internship(internships_services.approve(request.state.user, internship_id))
 
 
 @router.post("/internships/{internship_id}/reject", dependencies=[JSON])
-@roles_allowed(models.Role.PROFESSOR, models.Role.COMPANY)
+@roles_allowed(models.Role.PROMOTER_TUTOR, models.Role.HOST_TUTOR)
 def reject_internship(
     request: Request, internship_id: str, body: common_schemas.Rejection
 ) -> common_schemas.InternshipOutput:
@@ -352,13 +363,13 @@ def _entry_fields(body: common_schemas.EntryInput) -> tuple[Any, time, time, str
 
 
 @router.get(REGISTER)
-@roles_allowed(models.Role.STUDENT, models.Role.PROFESSOR, models.Role.COMPANY)
+@roles_allowed(models.Role.TRAINEE, models.Role.PROMOTER_TUTOR, models.Role.HOST_TUTOR)
 def get_register(request: Request, internship_id: str) -> common_schemas.Register:
     return presenters.register(*register_services.read_register(request.state.user, internship_id))
 
 
 @router.post(REGISTER + "/entries", status_code=201, dependencies=[JSON])
-@roles_allowed(models.Role.STUDENT, models.Role.PROFESSOR)
+@roles_allowed(models.Role.TRAINEE, models.Role.PROMOTER_TUTOR)
 def add_entry(
     request: Request, internship_id: str, body: common_schemas.EntryInput
 ) -> common_schemas.Entry:
@@ -367,7 +378,7 @@ def add_entry(
 
 
 @router.put(REGISTER + "/entries/{entry_id}", dependencies=[JSON])
-@roles_allowed(models.Role.STUDENT, models.Role.PROFESSOR)
+@roles_allowed(models.Role.TRAINEE, models.Role.PROMOTER_TUTOR)
 def change_entry(
     request: Request, internship_id: str, entry_id: str, body: common_schemas.EntryInput
 ) -> common_schemas.Entry:
@@ -382,7 +393,7 @@ def change_entry(
     status_code=204,
     response_class=Response,
 )
-@roles_allowed(models.Role.STUDENT, models.Role.PROFESSOR)
+@roles_allowed(models.Role.TRAINEE, models.Role.PROMOTER_TUTOR)
 def delete_entry(request: Request, internship_id: str, entry_id: str) -> None:
     register_services.delete_entry(request.state.user, internship_id, entry_id)
 
@@ -415,7 +426,7 @@ def read_notification(request: Request, notification_id: str) -> None:
 
 
 @router.get("/internships/{internship_id}/feedback")
-@roles_allowed(models.Role.COMPANY, models.Role.PROFESSOR)
+@roles_allowed(models.Role.HOST_TUTOR, models.Role.PROMOTER_TUTOR)
 def list_feedback(request: Request, internship_id: str) -> list[common_schemas.FeedbackOutput]:
     found = register_services.feedback_of(request.state.user, internship_id)
     return [presenters.feedback(row) for row in found]

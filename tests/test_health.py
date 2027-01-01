@@ -20,7 +20,7 @@ from django.test import SimpleTestCase, TransactionTestCase
 from config.database import mysql_database
 from tests.browser import Browser
 from tests.support import OAuthTestCase, make_user
-from tirocinio.services.common import health
+from tirocinio_smart.services.common import health
 
 LIVE = "/health/live"
 READY = "/health/ready"

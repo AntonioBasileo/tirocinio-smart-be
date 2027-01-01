@@ -26,7 +26,8 @@ COPY --from=dependencies /opt/venv /opt/venv
 COPY manage.py ./
 COPY api ./api
 COPY config ./config
-COPY tirocinio ./tirocinio
+COPY tirocinio_smart ./tirocinio_smart
+COPY scripts ./scripts
 # Compiled now: the file system can be read-only when the container runs. The permissions do not
 # depend on those of the machine that builds.
 RUN python -m compileall -q /app \
@@ -37,7 +38,7 @@ RUN /usr/local/bin/python -m pip uninstall --yes pip
 # A number, so that Kubernetes can verify runAsNonRoot.
 USER 10001:10001
 EXPOSE 8080
-# Exec form: uvicorn receives SIGTERM, and finishes the requests under way within the limit, which
-# must be shorter than terminationGracePeriodSeconds.
-CMD ["uvicorn", "config.asgi:app", "--host", "0.0.0.0", "--port", "8080", \
-     "--timeout-graceful-shutdown", "25"]
+# Exec form: the script receives SIGTERM and passes it to uvicorn, which finishes the requests under
+# way within the limit set there, shorter than terminationGracePeriodSeconds. Run by `sh`, so that it
+# does not depend on the execute bit of the machine that builds.
+CMD ["sh", "scripts/start.sh"]

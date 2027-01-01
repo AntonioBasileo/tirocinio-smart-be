@@ -8,32 +8,43 @@ from unittest import mock
 from django.test import SimpleTestCase
 
 from tests.support import frozen_at, make_user
-from tests.world import WorldTestCase, make_offer, make_student
-from tirocinio.models import Notification, Role
-from tirocinio.services import admin as admin_services
+from tests.world import (
+    WorldTestCase,
+    give_temporary_password,
+    make_offer,
+    make_trainee,
+    offer_body,
+)
+from tirocinio_smart.models import Notification, Role
+from tirocinio_smart.services import admin as admin_services
 
 ROOT = Path(__file__).resolve().parent.parent
 PATH = "/api/notifications"
-DELEGATE = {"email": "nuovo@acme.test", "firstName": "Nina", "lastName": "Nuova"}
+HOST_TUTOR = {"email": "nuovo@acme.test", "firstName": "Nina", "lastName": "Nuova"}
 
 
 class EventTestCase(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.second = make_user("admin2@unisa.it", Role.ADMIN)
-        make_user("admin3@unisa.it", Role.ADMIN, status="DISABLED")
+        self.second = make_user("admin2@ente.test", Role.ADMIN)
+        make_user("admin3@ente.test", Role.ADMIN, status="DISABLED")
 
     def told(self):
-        """(recipient, type, professor, company) of every notification."""
+        """(recipient, type, promoter_tutor, host_organization) of every notification."""
         return sorted(
-            (n.user.email, n.type, n.professor_id, n.company_id)
+            (n.user.email, n.type, n.promoter_tutor_id, n.host_organization_id)
             for n in Notification.objects.select_related("user")
         )
 
     def expect(self, *rows):
         expected = sorted(
-            (user.email, kind, professor and professor.pk, company and company.pk)
-            for user, kind, professor, company in rows
+            (
+                user.email,
+                kind,
+                promoter_tutor and promoter_tutor.pk,
+                host_organization and host_organization.pk,
+            )
+            for user, kind, promoter_tutor, host_organization in rows
         )
         self.assertEqual(self.told(), expected)
 
@@ -41,47 +52,48 @@ class EventTestCase(WorldTestCase):
         return self.ok(self.admin, "POST", f"/api/users/{user.id}/{action}", body, status)
 
 
-class ProfessorDeactivationTests(EventTestCase):
-    def test_students_replacement_administrators_and_the_professor(self):
-        third = make_student("s3@studenti.unisa.it", "0512100003", self.professor)
-        self.internship("PENDING_PROFESSOR")  # Of a student already among the followed.
+class PromoterTutorDeactivationTests(EventTestCase):
+    def test_trainees_replacement_administrators_and_the_promoter_tutor(self):
+        third = make_trainee("s3@studenti.ente.test", "0512100003", self.promoter_tutor)
+        self.internship("PENDING_HOST")  # Of a trainee already among the followed.
         self.internship("COMPLETED", third)
-        body = {"replacementProfessorId": str(self.other_professor.id)}
+        body = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
 
-        self.post(self.professor, "deactivate", body)
+        self.post(self.promoter_tutor, "deactivate", body)
 
         self.expect(
-            (self.student, "PROFESSOR_CHANGED", self.other_professor, None),
-            (third, "PROFESSOR_CHANGED", self.other_professor, None),
-            (self.other_professor, "STUDENTS_ASSIGNED", self.professor, None),
-            (self.second, "PROFESSOR_DEACTIVATED", self.professor, None),
-            (self.professor, "ACCOUNT_DEACTIVATED", None, None),
+            (self.trainee, "PROMOTER_TUTOR_CHANGED", self.other_promoter_tutor, None),
+            (third, "PROMOTER_TUTOR_CHANGED", self.other_promoter_tutor, None),
+            (self.other_promoter_tutor, "TRAINEES_ASSIGNED", self.promoter_tutor, None),
+            (self.second, "PROMOTER_TUTOR_DEACTIVATED", self.promoter_tutor, None),
+            (self.promoter_tutor, "ACCOUNT_DEACTIVATED", None, None),
         )
-        self.post(self.professor, "deactivate", body)  # Again: nobody is told twice.
+        self.post(self.promoter_tutor, "deactivate", body)  # Again: nobody is told twice.
         self.assertEqual(Notification.objects.count(), 5)
 
-        (seen,) = self.ok(self.student, "GET", PATH)["items"]
+        (seen,) = self.ok(self.trainee, "GET", PATH)["items"]
         self.assertEqual(
-            seen["professor"],
-            {"id": str(self.other_professor.id), "firstName": "Mario", "lastName": "Verdi"},
+            seen["promoterTutor"],
+            {"id": str(self.other_promoter_tutor.id), "firstName": "Mario", "lastName": "Verdi"},
         )
         self.assertEqual(
-            (seen["internshipId"], seen["offerTitle"], seen["companyName"]), (None, None, None)
+            (seen["internshipId"], seen["offerTitle"], seen["hostOrganizationName"]),
+            (None, None, None),
         )
-        (seen,) = self.ok(self.other_professor, "GET", PATH)["items"]
-        self.assertEqual(seen["professor"]["lastName"], "Bianchi")
+        (seen,) = self.ok(self.other_promoter_tutor, "GET", PATH)["items"]
+        self.assertEqual(seen["promoterTutor"]["lastName"], "Bianchi")
         self.assertNotIn("s3@", str(seen))
 
-    def test_without_students_only_administrators_and_the_professor(self):
-        lonely = make_user("lonely@unisa.it", Role.PROFESSOR)
-        self.post(lonely, "deactivate", {"replacementProfessorId": str(self.professor.id)})
+    def test_without_trainees_only_administrators_and_the_promoter_tutor(self):
+        lonely = make_user("lonely@ente.test", Role.PROMOTER_TUTOR)
+        self.post(lonely, "deactivate", {"replacementPromoterTutorId": str(self.promoter_tutor.id)})
         self.expect(
-            (self.second, "PROFESSOR_DEACTIVATED", lonely, None),
+            (self.second, "PROMOTER_TUTOR_DEACTIVATED", lonely, None),
             (lonely, "ACCOUNT_DEACTIVATED", None, None),
         )
 
-    def test_the_professor_reads_it_once_reactivated(self):
-        lonely = make_user("lonely@unisa.it", Role.PROFESSOR)
+    def test_the_promoter_tutor_reads_it_once_reactivated(self):
+        lonely = make_user("lonely@ente.test", Role.PROMOTER_TUTOR)
         self.post(lonely, "deactivate", {})
         self.post(lonely, "reactivate")
         types = Notification.objects.filter(user=lonely).values_list("type", flat=True)
@@ -97,7 +109,7 @@ class AdministratorNotificationTests(EventTestCase):
 
     def setUp(self):
         super().setUp()
-        self.third = make_user("admin4@unisa.it", Role.ADMIN, first_name="Carla")
+        self.third = make_user("admin4@ente.test", Role.ADMIN, first_name="Carla")
 
     def among_administrators(self):
         return sorted(
@@ -122,7 +134,7 @@ class AdministratorNotificationTests(EventTestCase):
         self.assertEqual(
             seen["actor"], {"id": str(self.admin.id), "firstName": "Mario", "lastName": "Rossi"}
         )
-        for name in ("professor", "companyName", "internshipId", "offerTitle"):
+        for name in ("promoterTutor", "hostOrganizationName", "internshipId", "offerTitle"):
             self.assertIsNone(seen[name], name)
 
     def test_a_new_password_and_a_reactivation(self):
@@ -155,21 +167,23 @@ class AdministratorNotificationTests(EventTestCase):
         self.assertEqual(self.among_administrators(), [])
 
     def test_only_about_administrators_and_only_to_them(self):
-        self.post(self.professor, "temporary-password")
-        self.post(self.student, "temporary-password")
-        self.post(self.delegate, "temporary-password")
+        self.post(self.promoter_tutor, "temporary-password")
+        self.post(self.trainee, "temporary-password")
+        self.post(self.host_tutor, "temporary-password")
         self.assertEqual(self.among_administrators(), [])
 
         self.post(self.second, "temporary-password")
-        for user in (self.other_professor, self.other_student, self.other_delegate):
+        for user in (self.other_promoter_tutor, self.other_trainee, self.other_host_tutor):
             self.assertEqual(self.ok(user, "GET", PATH)["total"], 0)
         (seen,) = self.ok(self.third, "GET", PATH)["items"]
-        self.refused(self.other_professor, "POST", f"{PATH}/{seen['id']}/read", 404, "NOT_FOUND")
+        self.refused(
+            self.other_promoter_tutor, "POST", f"{PATH}/{seen['id']}/read", 404, "NOT_FOUND"
+        )
 
     def test_undone_with_the_action(self):
         self.bearer(self.admin)
         base = f"/api/users/{self.second.id}"
-        off = make_user("admin5@unisa.it", Role.ADMIN, status="DISABLED")
+        off = make_user("admin5@ente.test", Role.ADMIN, status="DISABLED")
         actions = (
             (f"{base}/deactivate", {}),
             (f"{base}/temporary-password", None),
@@ -198,65 +212,135 @@ class AdministratorNotificationTests(EventTestCase):
 
 class PasswordNotificationTests(EventTestCase):
     def test_only_the_user(self):
-        self.post(self.student, "temporary-password")
-        self.expect((self.student, "PASSWORD_RESET_BY_ADMIN", None, None))
+        self.post(self.trainee, "temporary-password")
+        self.expect((self.trainee, "PASSWORD_RESET_BY_ADMIN", None, None))
 
     def test_creating_an_account_tells_nobody(self):
-        body = {"email": "new@unisa.it", "firstName": "A", "lastName": "B", "role": "PROFESSOR"}
+        body = {
+            "email": "new@ente.test",
+            "firstName": "A",
+            "lastName": "B",
+            "role": "PROMOTER_TUTOR",
+        }
         self.ok(self.admin, "POST", "/api/users", body, 201)
-        company = {"name": "Nuova", "vatNumber": "IT9", "delegate": DELEGATE}
-        self.ok(self.admin, "POST", "/api/companies", company, 201)
+        host_organization = {"name": "Nuova", "vatNumber": "IT9", "tutor": HOST_TUTOR}
+        self.ok(self.admin, "POST", "/api/host-organizations", host_organization, 201)
         self.assertEqual(self.told(), [])
 
 
-class DelegateNotificationTests(EventTestCase):
-    def replace(self, status=200):
-        path = f"/api/companies/{self.company.id}/delegate"
-        return self.ok(self.admin, "PUT", path, DELEGATE, status)
-
-    def student_with(self, number, status, professor, offer=None):
-        student = make_student(f"n{number}@studenti.unisa.it", f"9{number}", professor)
-        self.internship(status, student, professor, offer)
-        return student
-
-    def test_students_with_an_open_internship_their_professor_and_administrators(self):
-        third = make_user("prof3@unisa.it", Role.PROFESSOR)
-        gone = make_user("prof4@unisa.it", Role.PROFESSOR, status="DISABLED")
-        active = self.student_with(1, "ACTIVE", self.professor)
-        by_company = self.student_with(2, "PENDING_COMPANY", self.professor)
-        by_professor = self.student_with(3, "PENDING_PROFESSOR", gone)
-        # The professor now, not the one written in the internship.
-        moved = make_student("m@studenti.unisa.it", "99", third)
-        self.internship("ACTIVE", moved, self.other_professor)
-        for number, status in ((4, "COMPLETED"), (5, "INTERRUPTED"), (6, "REJECTED")):
-            self.student_with(number, status, self.other_professor)
-        elsewhere = make_offer(self.other_company)
-        self.student_with(7, "ACTIVE", self.other_professor, elsewhere)
-
-        self.replace()
-
-        expected = (active, by_company, by_professor, moved, self.professor, third, self.second)
-        self.expect(*((u, "DELEGATE_REPLACED", None, self.company) for u in expected))
-        (seen,) = self.ok(self.professor, "GET", PATH)["items"]
-        self.assertEqual(seen["companyName"], "Acme")
-        self.assertEqual(
-            (seen["professor"], seen["internshipId"], seen["offerTitle"]), (None, None, None)
+class HostTutorNotificationTests(EventTestCase):
+    def setUp(self):
+        super().setUp()
+        self.colleague = make_user(
+            "collega@acme.test",
+            Role.HOST_TUTOR,
+            host_organization=self.host_organization,
+            first_name="Cora",
         )
 
-    def test_without_internships_only_the_other_administrators(self):
-        self.replace()
-        self.expect((self.second, "DELEGATE_REPLACED", None, self.company))
+    def deactivate(self, status=200):
+        body = {"replacementHostTutorId": str(self.colleague.id)}
+        return self.post(self.host_tutor, "deactivate", body, status)
+
+    def trainee_with(self, number, status, promoter_tutor, offer=None):
+        trainee = make_trainee(f"n{number}@studenti.ente.test", f"9{number}", promoter_tutor)
+        self.internship(status, trainee, promoter_tutor, offer)
+        return trainee
+
+    def test_trainees_with_an_open_internship_their_promoter_tutor_and_administrators(self):
+        third = make_user("prof3@ente.test", Role.PROMOTER_TUTOR)
+        gone = make_user("prof4@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
+        active = self.trainee_with(1, "ACTIVE", self.promoter_tutor)
+        accepted = self.trainee_with(2, "PENDING_PROMOTER", self.promoter_tutor)
+        orphan = self.trainee_with(3, "PENDING_HOST", gone)
+        # The promoter tutor now, not the one written in the internship.
+        moved = make_trainee("m@studenti.ente.test", "99", third)
+        self.internship("ACTIVE", moved, self.other_promoter_tutor)
+        for number, status in ((4, "COMPLETED"), (5, "INTERRUPTED"), (6, "REJECTED")):
+            self.trainee_with(number, status, self.other_promoter_tutor)
+        elsewhere = make_offer(self.other_host_organization)
+        self.trainee_with(7, "ACTIVE", self.other_promoter_tutor, elsewhere)
+
+        self.deactivate()
+        self.deactivate()  # Again: nobody is told twice.
+
+        changed = (active, accepted, orphan, moved, self.promoter_tutor, third)
+        organization = self.host_organization
+        self.expect(
+            *((user, "HOST_TUTOR_CHANGED", None, organization) for user in changed),
+            (self.colleague, "OFFERS_ASSIGNED", None, organization),
+            (self.second, "HOST_TUTOR_DEACTIVATED", None, organization),
+            (self.host_tutor, "ACCOUNT_DEACTIVATED", None, None),
+        )
+        named = {(n.type, n.host_tutor_id) for n in Notification.objects.exclude(host_tutor=None)}
+        self.assertEqual(
+            named,
+            {
+                ("HOST_TUTOR_CHANGED", self.colleague.pk),
+                ("HOST_TUTOR_DEACTIVATED", self.host_tutor.pk),
+            },
+        )
+        (seen,) = self.ok(self.promoter_tutor, "GET", PATH)["items"]
+        self.assertEqual(
+            (seen["hostOrganizationName"], seen["hostTutor"]["firstName"]), ("Acme", "Cora")
+        )
+        self.assertEqual(
+            (seen["promoterTutor"], seen["internshipId"], seen["offerTitle"]), (None, None, None)
+        )
+        (seen,) = self.ok(self.second, "GET", PATH)["items"]
+        self.assertEqual(seen["hostTutor"]["id"], str(self.host_tutor.id))
+
+    def test_without_internships_the_new_tutor_and_the_other_administrators(self):
+        self.deactivate()
+        self.expect(
+            (self.colleague, "OFFERS_ASSIGNED", None, self.host_organization),
+            (self.second, "HOST_TUTOR_DEACTIVATED", None, self.host_organization),
+            (self.host_tutor, "ACCOUNT_DEACTIVATED", None, None),
+        )
+
+    def test_the_offer_given_by_the_administrator_to_a_colleague(self):
+        active = self.trainee_with(1, "ACTIVE", self.promoter_tutor)
+        path = f"/api/offers/{self.offer.id}"
+        body = offer_body(hostTutorId=str(self.colleague.id))
+        self.ok(self.admin, "PUT", path, body)
+        self.ok(self.admin, "PUT", path, body)  # Again: the tutor is already that one.
+        self.expect(
+            (active, "HOST_TUTOR_CHANGED", None, self.host_organization),
+            (self.promoter_tutor, "HOST_TUTOR_CHANGED", None, self.host_organization),
+            (self.colleague, "OFFERS_ASSIGNED", None, self.host_organization),
+        )
+
+    def test_the_tutor_of_a_deleted_account_is_null(self):
+        active = self.trainee_with(1, "ACTIVE", self.promoter_tutor)
+        self.deactivate()
+        # The new tutor never entered: deactivating deletes the account.
+        give_temporary_password(self.colleague)
+        third = make_user(
+            "terzo@acme.test", Role.HOST_TUTOR, host_organization=self.host_organization
+        )
+        self.post(self.colleague, "deactivate", {"replacementHostTutorId": str(third.id)}, 204)
+        seen = self.ok(active, "GET", PATH)["items"]
+        self.assertEqual(sorted(n["hostTutor"] is None for n in seen), [False, True], seen)
+        self.assertEqual({n["hostOrganizationName"] for n in seen}, {"Acme"})
+        # A deleted account is not a deactivation: the administrators were told of the first only.
+        told = Notification.objects.filter(type="HOST_TUTOR_DEACTIVATED")
+        self.assertEqual(told.count(), 1)
 
 
 class UndoneTogetherTests(EventTestCase):
     def test_no_notification_without_the_action_and_the_other_way_round(self):
         self.internship("ACTIVE")
+        colleague = make_user(
+            "collega@acme.test", Role.HOST_TUTOR, host_organization=self.host_organization
+        )
         self.bearer(self.admin)
-        moved = {"replacementProfessorId": str(self.other_professor.id)}
+        moved = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
+        given = {"replacementHostTutorId": str(colleague.id)}
         for method, path, body in (
-            ("POST", f"/api/users/{self.professor.id}/deactivate", moved),
-            ("POST", f"/api/users/{self.student.id}/temporary-password", None),
-            ("PUT", f"/api/companies/{self.company.id}/delegate", DELEGATE),
+            ("POST", f"/api/users/{self.promoter_tutor.id}/deactivate", moved),
+            ("POST", f"/api/users/{self.trainee.id}/temporary-password", None),
+            ("POST", f"/api/users/{self.host_tutor.id}/deactivate", given),
+            ("PUT", f"/api/offers/{self.offer.id}", offer_body(hostTutorId=str(colleague.id))),
         ):
             with self.subTest(path=path):
                 with (
@@ -266,35 +350,40 @@ class UndoneTogetherTests(EventTestCase):
                     self.assertLogs("api.main", "ERROR"),
                 ):
                     self.ok(self.admin, method, path, body, 500)
-                self.professor.refresh_from_db()
-                self.company.refresh_from_db()
-                self.student.refresh_from_db()
-                self.assertEqual(self.professor.status, "ACTIVE")
-                self.assertEqual(self.company.delegate_id, self.delegate.pk)
-                self.assertFalse(self.student.must_change_password)
+                for row in (self.promoter_tutor, self.host_tutor, self.trainee, self.offer):
+                    row.refresh_from_db()
+                self.assertEqual(
+                    (self.promoter_tutor.status, self.host_tutor.status), ("ACTIVE", "ACTIVE")
+                )
+                self.assertEqual(self.offer.host_tutor_id, self.host_tutor.pk)
+                self.assertFalse(self.trainee.must_change_password)
                 self.assertEqual(Notification.objects.count(), 0)
 
 
 class ErasureNotificationTests(EventTestCase):
-    def test_nothing_about_the_student_stays_with_the_others(self):
-        self.internship("PENDING_PROFESSOR")
-        path = f"/api/companies/{self.company.id}/delegate"
-        self.ok(self.admin, "PUT", path, DELEGATE)
-        self.post(
-            self.professor, "deactivate", {"replacementProfessorId": str(self.other_professor.id)}
+    def test_nothing_about_the_trainee_stays_with_the_others(self):
+        self.internship("PENDING_HOST")
+        colleague = make_user(
+            "collega@acme.test", Role.HOST_TUTOR, host_organization=self.host_organization
         )
-        self.post(self.student, "temporary-password")
-        others = Notification.objects.exclude(user=self.student).count()
+        self.post(self.host_tutor, "deactivate", {"replacementHostTutorId": str(colleague.id)})
+        self.post(
+            self.promoter_tutor,
+            "deactivate",
+            {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)},
+        )
+        self.post(self.trainee, "temporary-password")
+        others = Notification.objects.exclude(user=self.trainee).count()
 
-        body = {"confirmEmail": self.student.email}
-        self.post(self.student, "erase", body, 204)
+        body = {"confirmEmail": self.trainee.email}
+        self.post(self.trainee, "erase", body, 204)
 
         self.assertEqual(Notification.objects.count(), others)
-        self.assertNotIn(self.student.email, str(list(Notification.objects.values())))
-        for user in (self.other_professor, self.second):
+        self.assertNotIn(self.trainee.email, str(list(Notification.objects.values())))
+        for user in (self.other_promoter_tutor, self.second, colleague):
             found = str(self.ok(user, "GET", PATH))
-            self.assertNotIn(self.student.email, found)
-            self.assertNotIn(str(self.student.id), found)
+            self.assertNotIn(self.trainee.email, found)
+            self.assertNotIn(str(self.trainee.id), found)
 
 
 class SectionTests(WorldTestCase):
@@ -302,17 +391,17 @@ class SectionTests(WorldTestCase):
         super().setUp()
         for hour in range(25):
             with frozen_at(datetime(2026, 1, 1 + hour // 24, hour % 24, tzinfo=UTC)):
-                Notification.objects.create(user=self.student, type="HOURS_REACHED")
-        self.theirs = Notification.objects.create(user=self.other_student, type="HOURS_REACHED")
+                Notification.objects.create(user=self.trainee, type="HOURS_REACHED")
+        self.theirs = Notification.objects.create(user=self.other_trainee, type="HOURS_REACHED")
 
     def page(self, query="", user=None):
-        return self.ok(user or self.student, "GET", PATH + query)
+        return self.ok(user or self.trainee, "GET", PATH + query)
 
     def unread(self, user=None):
-        return self.ok(user or self.student, "GET", PATH + "/unread-count")
+        return self.ok(user or self.trainee, "GET", PATH + "/unread-count")
 
     def read(self, notification_id):
-        self.ok(self.student, "POST", f"{PATH}/{notification_id}/read", status=204)
+        self.ok(self.trainee, "POST", f"{PATH}/{notification_id}/read", status=204)
 
     def test_pages_from_the_newest_without_overlaps(self):
         first, second = self.page(), self.page("?page=1")
@@ -329,7 +418,7 @@ class SectionTests(WorldTestCase):
     def test_bad_queries(self):
         for query in ("?size=101", "?size=0", "?page=-1", "?read=maybe", "?sort=createdAt"):
             with self.subTest(query=query):
-                self.refused(self.student, "GET", PATH + query, 422, "VALIDATION_ERROR")
+                self.refused(self.trainee, "GET", PATH + query, 422, "VALIDATION_ERROR")
 
     def test_filter_and_count(self):
         newest = self.page("?size=2")["items"]
@@ -348,8 +437,8 @@ class SectionTests(WorldTestCase):
         with frozen_at(datetime(2026, 2, 1, tzinfo=UTC)):
             self.read(first)
         with frozen_at(datetime(2026, 2, 2, tzinfo=UTC)):
-            self.ok(self.student, "POST", PATH + "/read-all", status=204)
-        self.ok(self.student, "POST", PATH + "/read-all", status=204)
+            self.ok(self.trainee, "POST", PATH + "/read-all", status=204)
+        self.ok(self.trainee, "POST", PATH + "/read-all", status=204)
         self.assertEqual(self.unread(), {"count": 0})
         self.assertEqual(self.page("?read=false")["total"], 0)
         self.assertEqual(
@@ -357,23 +446,23 @@ class SectionTests(WorldTestCase):
         )
         self.theirs.refresh_from_db()
         self.assertIsNone(self.theirs.read_at)
-        self.assertEqual(self.unread(self.other_student), {"count": 1})
+        self.assertEqual(self.unread(self.other_trainee), {"count": 1})
 
     def test_each_one_has_their_own(self):
         self.assertEqual(
-            [n["id"] for n in self.page(user=self.other_student)["items"]], [str(self.theirs.id)]
+            [n["id"] for n in self.page(user=self.other_trainee)["items"]], [str(self.theirs.id)]
         )
-        for user in (self.admin, self.professor, self.delegate):
+        for user in (self.admin, self.promoter_tutor, self.host_tutor):
             with self.subTest(role=user.role):
                 self.assertEqual(self.page(user=user)["total"], 0)
                 self.assertEqual(self.unread(user), {"count": 0})
-        self.refused(self.student, "POST", f"{PATH}/{self.theirs.id}/read", 404, "NOT_FOUND")
+        self.refused(self.trainee, "POST", f"{PATH}/{self.theirs.id}/read", 404, "NOT_FOUND")
 
 
 class NoEmailTests(SimpleTestCase):
     def test_no_code_can_send_one(self):
         senders = ("django.core.mail", "smtplib", "email.mime", "email.message")
-        for folder in ("api", "config", "tirocinio"):
+        for folder in ("api", "config", "tirocinio_smart"):
             for path in (ROOT / folder).rglob("*.py"):
                 imports = []
                 for node in ast.walk(ast.parse(path.read_text())):

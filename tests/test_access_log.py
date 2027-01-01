@@ -1,5 +1,5 @@
 """The access log of uvicorn: method, route and status, without ids nor query strings, since a log
-cannot be cleaned of an erased student (decision of the user)."""
+cannot be cleaned of an erased trainee (decision of the user)."""
 
 import http.client
 import logging
@@ -19,8 +19,8 @@ from api.routes import ROUTERS
 
 ROOT = Path(__file__).resolve().parent.parent
 LINE = '%s - "%s %s HTTP/%s" %d'
-STUDENT = uuid4()
-TRACES = ("zelinda", "quarantotto", "0777123456", "studenti.unisa.it", "%40")
+TRAINEE = uuid4()
+TRACES = ("zelinda", "quarantotto", "0777123456", "studenti.ente.test", "%40")
 
 
 def filters():
@@ -67,23 +67,23 @@ class FilterTests(SimpleTestCase):
 
     def test_ids_however_written(self):
         for written in (
-            str(STUDENT),
-            STUDENT.hex,
-            str(STUDENT).upper(),
-            str(STUDENT).replace("-", "%2D"),
-            "".join(f"%{ord(c):02X}" for c in str(STUDENT)),
+            str(TRAINEE),
+            TRAINEE.hex,
+            str(TRAINEE).upper(),
+            str(TRAINEE).replace("-", "%2D"),
+            "".join(f"%{ord(c):02X}" for c in str(TRAINEE)),
         ):
             with self.subTest(written=written):
                 line = self.shown(f"/api/users/{written}/erase", "POST", 204)
                 self.assertEqual(line, '127.0.0.1:5 - "POST /api/users/{id}/erase HTTP/1.1" 204')
 
     def test_queries_and_unknown_paths(self):
-        query = "?q=Zelinda+Quarantotto&email=z%40studenti.unisa.it&studentNumber=0777123456"
+        query = "?q=Zelinda+Quarantotto&email=z%40studenti.ente.test&traineeCode=0777123456"
         for target, expected in (
             ("/api/users" + query, "/api/users"),
-            (f"/api/students/{STUDENT}?", "/api/students/{id}"),
+            (f"/api/trainees/{TRAINEE}?", "/api/trainees/{id}"),
             ("/zelinda/0777123456" + query, "/{id}/{id}"),
-            ("/api/zelinda.quarantotto%40studenti.unisa.it", "/api/{id}"),
+            ("/api/zelinda.quarantotto%40studenti.ente.test", "/api/{id}"),
             ("/api/users%3Fq=zelinda", "/api/{id}"),
             ("/api/Users/zelinda/", "/api/{id}/{id}/"),
             ("//api//0777123456", "//api//{id}"),
@@ -118,7 +118,7 @@ class FilterTests(SimpleTestCase):
                 self.assertEqual(len(self.written(LINE, "c", "GET", other, "1.1", 204)), 1)
 
     def test_a_line_of_another_shape_is_dropped(self):
-        path = f"/api/users/{STUDENT}"
+        path = f"/api/users/{TRAINEE}"
         for message, args in (
             (f"GET {path}", ()),
             ("%s %s", ("GET", path)),
@@ -139,7 +139,7 @@ class ServerTests(SimpleTestCase):
     """uvicorn started as in the README, with the settings of the tests and no database: every
     request here is refused before one is needed."""
 
-    def serve(self, requests):
+    def serve(self, requests, headers=None):
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
@@ -165,7 +165,7 @@ class ServerTests(SimpleTestCase):
             statuses = []
             for method, target in requests:
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-                connection.request(method, target)
+                connection.request(method, target, headers=headers or {})
                 statuses.append(connection.getresponse().status)
                 connection.close()
             server.terminate()
@@ -192,12 +192,12 @@ class ServerTests(SimpleTestCase):
         self.assertIn('"GET /api/me HTTP/1.1" 401', lines[0])
 
     def test_the_access_log_holds_nothing_of_who_was_searched(self):
-        encoded = "".join(f"%{ord(c):02X}" for c in str(STUDENT))
+        encoded = "".join(f"%{ord(c):02X}" for c in str(TRAINEE))
         requests = (
-            ("POST", f"/api/users/{STUDENT}/erase"),
-            ("PUT", f"/api/users/{STUDENT.hex}/student-number"),
+            ("POST", f"/api/users/{TRAINEE}/erase"),
+            ("PUT", f"/api/users/{TRAINEE.hex}/trainee-code"),
             ("POST", f"/api/users/{encoded}/temporary-password"),
-            ("GET", "/api/users?q=Zelinda&email=zelinda%40studenti.unisa.it&n=0777123456"),
+            ("GET", "/api/users?q=Zelinda&email=zelinda%40studenti.ente.test&n=0777123456"),
             ("GET", "/quarantotto/0777123456%2Fzelinda%3Fq=zelinda"),
         )
         statuses, out, err = self.serve(requests)
@@ -207,7 +207,7 @@ class ServerTests(SimpleTestCase):
             [re.search(r'"(.+) HTTP/1.1" (\d+)', line).groups() for line in lines],
             [
                 ("POST /api/users/{id}/erase", "401"),
-                ("PUT /api/users/{id}/student-number", "401"),
+                ("PUT /api/users/{id}/trainee-code", "401"),
                 ("POST /api/users/{id}/temporary-password", "401"),
                 ("GET /api/users", "401"),
                 ("GET /{id}/{id}", "401"),
@@ -215,5 +215,24 @@ class ServerTests(SimpleTestCase):
             out + err,
         )
         everything = (out + err).lower()
-        for trace in (*TRACES, str(STUDENT), STUDENT.hex, encoded.lower()):
+        for trace in (*TRACES, str(TRAINEE), TRAINEE.hex, encoded.lower()):
+            self.assertNotIn(trace, everything)
+
+    def test_the_referer_is_never_logged_not_even_with_an_error(self):
+        """The first requests after the sign-in can carry the code of /auth/callback (N10)."""
+        code = "codice-finto-7f3a9c"
+        referer = f"https://ente.test/auth/callback?code={code}&state=stato-finto-51b2"
+        requests = (
+            ("GET", "/api/app-config"),  # The child has no tables: a real 500.
+            ("GET", "/api/me"),
+            ("GET", "/api/nowhere"),
+            ("GET", "/health/live"),
+            ("POST", "/api/auth/login"),
+        )
+        statuses, out, err = self.serve(requests, {"Referer": referer})
+        self.assertEqual(statuses[0], 500, out + err)
+        self.assertEqual(statuses[3], 204, out + err)
+        self.assertIn("Unexpected error", err)  # The error was logged, without the header.
+        everything = out + err
+        for trace in (code, "stato-finto-51b2", "auth/callback", "ente.test"):
             self.assertNotIn(trace, everything)

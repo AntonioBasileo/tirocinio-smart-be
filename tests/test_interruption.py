@@ -1,24 +1,22 @@
 """An administrator stops an active internship (contract §7, decision of the user)."""
 
-from datetime import UTC, datetime
 from unittest import mock
 
 from tests.world import (
     WorldTestCase,
     entry_body,
     make_entry,
-    make_offer,
     offer_body,
 )
-from tirocinio.models import Feedback, Internship, Notification, RegisterEntry, User
+from tirocinio_smart.models import Feedback, Internship, Notification, RegisterEntry, User
 
-REASON = "Lo studente non si presenta"
+REASON = "Lo traineee non si presenta"
 
 
 class InterruptionTestCase(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.active = self.internship("ACTIVE", professor_approved_at="2026-01-01T00:00:00Z")
+        self.active = self.internship("ACTIVE")
         self.base = f"/api/internships/{self.active.id}"
         self.register = self.base + "/register"
 
@@ -34,21 +32,21 @@ class InterruptTests(InterruptionTestCase):
             ("INTERRUPTED", REASON, None),
         )
         self.assertIsNotNone(made["interruptedAt"])
-        for user in (self.student, self.professor, self.delegate, self.admin):
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor, self.admin):
             with self.subTest(role=user.role):
                 found = self.ok(user, "GET", self.base)
                 self.assertEqual(found["interruptionReason"], REASON)
                 listed = self.ok(user, "GET", "/api/internships?status=INTERRUPTED")
                 self.assertEqual([i["id"] for i in listed["items"]], [str(self.active.id)])
-        for user in (self.other_student, self.other_professor, self.other_delegate):
+        for user in (self.other_trainee, self.other_promoter_tutor, self.other_host_tutor):
             self.refused(user, "GET", self.base, 404, "NOT_FOUND")
 
     def test_others_have_no_reason_or_date(self):
-        found = self.ok(self.student, "GET", self.base)
+        found = self.ok(self.trainee, "GET", self.base)
         self.assertEqual((found["interruptedAt"], found["interruptionReason"]), (None, None))
 
     def test_only_an_administrator(self):
-        for user in (self.student, self.professor, self.delegate):
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             self.refused(user, "POST", self.base + "/interrupt", 403, "FORBIDDEN", {"reason": "no"})
         self.active.refresh_from_db()
         self.assertEqual(self.active.status, "ACTIVE")
@@ -65,8 +63,8 @@ class InterruptTests(InterruptionTestCase):
 
     def test_only_an_active_internship(self):
         for status in (
-            "PENDING_PROFESSOR",
-            "PENDING_COMPANY",
+            "PENDING_HOST",
+            "PENDING_PROMOTER",
             "REJECTED",
             "CANCELLED",
             "COMPLETED",
@@ -89,31 +87,32 @@ class InterruptTests(InterruptionTestCase):
         path = self.base + "/interrupt"
         body = {"reason": "Altro motivo"}
         self.refused(self.admin, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", body)
-        for user in (self.professor, self.delegate):
+        for user in (self.promoter_tutor, self.host_tutor):
             self.refused(user, "POST", self.base + "/approve", 409, "INTERNSHIP_STATE_INVALID")
-        self.refused(self.student, "POST", self.base + "/cancel", 409, "INTERNSHIP_STATE_INVALID")
+        self.refused(self.trainee, "POST", self.base + "/cancel", 409, "INTERNSHIP_STATE_INVALID")
         self.assertEqual(self.ok(self.admin, "GET", self.base)["interruptionReason"], REASON)
         self.assertEqual(Notification.objects.count(), 1)
 
-    def test_only_the_student_is_told(self):
+    def test_only_the_trainee_is_told(self):
         self.interrupt()
-        (notification,) = self.ok(self.student, "GET", "/api/notifications")["items"]
+        (notification,) = self.ok(self.trainee, "GET", "/api/notifications")["items"]
         self.assertEqual(
             (
                 notification["type"],
                 notification["internshipId"],
                 notification["offerTitle"],
-                notification["companyName"],
+                notification["hostOrganizationName"],
             ),
             ("INTERNSHIP_INTERRUPTED", str(self.active.id), "Stage", "Acme"),
         )
-        for user in (self.professor, self.delegate, self.admin):
+        for user in (self.promoter_tutor, self.host_tutor, self.admin):
             self.assertEqual(self.ok(user, "GET", "/api/notifications")["items"], [])
 
     def test_all_or_nothing(self):
         with (
             mock.patch(
-                "tirocinio.services.admin.Notification.objects.create", side_effect=RuntimeError
+                "tirocinio_smart.services.admin.Notification.objects.create",
+                side_effect=RuntimeError,
             ),
             self.assertLogs("api.main", "ERROR"),
         ):
@@ -127,11 +126,11 @@ class AfterInterruptionTests(InterruptionTestCase):
         super().setUp()
         self.entry = make_entry(self.active, 9, 11)
         self.approved = make_entry(self.active, 12, 14, status="APPROVED")
-        Feedback.objects.create(internship=self.active, author=self.delegate, text="Prima")
+        Feedback.objects.create(internship=self.active, author=self.host_tutor, text="Prima")
         self.interrupt()
 
     def test_the_register_is_read_only(self):
-        for user in (self.student, self.professor, self.delegate):
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             found = self.ok(user, "GET", self.register)
             self.assertEqual(
                 (len(found["entries"]), found["approvedMinutes"], found["finalApproval"]),
@@ -140,18 +139,18 @@ class AfterInterruptionTests(InterruptionTestCase):
         self.refused(self.admin, "GET", self.register, 403, "FORBIDDEN")
         entry = f"{self.register}/entries/{self.entry.id}"
         for user, method, path, body in (
-            (self.student, "POST", self.register + "/entries", entry_body("15:00", "16:00")),
-            (self.professor, "PUT", entry, entry_body()),
-            (self.student, "DELETE", entry, None),
+            (self.trainee, "POST", self.register + "/entries", entry_body("15:00", "16:00")),
+            (self.promoter_tutor, "PUT", entry, entry_body()),
+            (self.trainee, "DELETE", entry, None),
             (
-                self.delegate,
+                self.host_tutor,
                 "POST",
                 self.register + "/approvals",
                 {"entries": [{"id": str(self.entry.id), "version": 1}]},
             ),
-            (self.delegate, "POST", entry + "/reject", {"version": 1, "reason": "no"}),
+            (self.host_tutor, "POST", entry + "/reject", {"version": 1, "reason": "no"}),
             (
-                self.professor,
+                self.promoter_tutor,
                 "POST",
                 self.register + "/final-approval",
                 {"approvedMinutes": 120},
@@ -163,27 +162,27 @@ class AfterInterruptionTests(InterruptionTestCase):
 
     def test_no_new_feedback_but_the_old_one_stays(self):
         path = self.base + "/feedback"
-        self.refused(self.delegate, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", {"text": "Dopo"})
-        for user in (self.delegate, self.professor):
+        self.refused(self.host_tutor, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", {"text": "Dopo"})
+        for user in (self.host_tutor, self.promoter_tutor):
             self.assertEqual([f["text"] for f in self.ok(user, "GET", path)], ["Prima"])
 
     def test_a_new_request_starts_from_zero(self):
         body = {"offerId": str(self.offer.id)}
-        made = self.ok(self.student, "POST", "/api/internships", body, 201)
+        made = self.ok(self.trainee, "POST", "/api/internships", body, 201)
         self.assertEqual(
             (made["status"], made["loggedMinutes"], made["approvedMinutes"]),
-            ("PENDING_PROFESSOR", 0, 0),
+            ("PENDING_HOST", 0, 0),
         )
         self.assertEqual((made["interruptedAt"], made["interruptionReason"]), (None, None))
         new = f"/api/internships/{made['id']}"
-        self.ok(self.professor, "POST", new + "/approve")
-        self.ok(self.delegate, "POST", new + "/approve")
-        found = self.ok(self.student, "GET", new + "/register")
+        self.ok(self.host_tutor, "POST", new + "/approve")
+        self.ok(self.promoter_tutor, "POST", new + "/approve")
+        found = self.ok(self.trainee, "GET", new + "/register")
         self.assertEqual(
             (found["entries"], found["loggedMinutes"], found["approvedMinutes"]), ([], 0, 0)
         )
         self.refused(
-            self.professor,
+            self.promoter_tutor,
             "POST",
             new + "/register/final-approval",
             409,
@@ -191,53 +190,34 @@ class AfterInterruptionTests(InterruptionTestCase):
             {"approvedMinutes": 120},
         )
 
-    def test_the_professor_can_be_changed(self):
+    def test_the_promoter_tutor_can_be_changed(self):
         body = {
-            "professorId": str(self.other_professor.id),
+            "promoterTutorId": str(self.other_promoter_tutor.id),
             "hardSkills": [],
             "softSkills": [],
         }
-        self.ok(self.student, "PUT", "/api/me/student-profile", body)
-        self.assertEqual(self.ok(self.other_professor, "GET", self.base)["status"], "INTERRUPTED")
-        self.refused(self.professor, "GET", self.base, 404, "NOT_FOUND")
+        self.ok(self.trainee, "PUT", "/api/me/trainee-profile", body)
+        self.assertEqual(
+            self.ok(self.other_promoter_tutor, "GET", self.base)["status"], "INTERRUPTED"
+        )
+        self.refused(self.promoter_tutor, "GET", self.base, 404, "NOT_FOUND")
 
-    def test_the_student_can_then_be_erased(self):
-        path = f"/api/users/{self.student.id}/erase"
-        with self.assertLogs("tirocinio.services.admin", "WARNING"):
-            self.ok(self.admin, "POST", path, {"confirmEmail": self.student.email}, 204)
+    def test_the_trainee_can_then_be_erased(self):
+        path = f"/api/users/{self.trainee.id}/erase"
+        with self.assertLogs("tirocinio_smart.services.admin", "WARNING"):
+            self.ok(self.admin, "POST", path, {"confirmEmail": self.trainee.email}, 204)
         for model in (Internship, RegisterEntry, Feedback, Notification):
             self.assertFalse(model.objects.exists(), model.__name__)
-        self.assertFalse(User.objects.filter(pk=self.student.pk).exists())
+        self.assertFalse(User.objects.filter(pk=self.trainee.pk).exists())
 
-    def test_the_professor_can_be_deactivated_and_history_stays(self):
-        body = {"replacementProfessorId": str(self.other_professor.id)}
-        self.ok(self.admin, "POST", f"/api/users/{self.professor.id}/deactivate", body)
+    def test_the_promoter_tutor_can_be_deactivated_and_history_stays(self):
+        body = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
+        self.ok(self.admin, "POST", f"/api/users/{self.promoter_tutor.id}/deactivate", body)
         self.active.refresh_from_db()
-        self.assertEqual(self.active.professor_id, self.professor.pk)
-        self.ok(self.other_professor, "GET", self.register)
+        self.assertEqual(self.active.promoter_tutor_id, self.promoter_tutor.pk)
+        self.ok(self.other_promoter_tutor, "GET", self.register)
 
     def test_closing_the_offer_does_not_remove_it(self):
         self.ok(self.admin, "PUT", f"/api/offers/{self.offer.id}", offer_body(status="CLOSED"))
         self.assertEqual(Internship.objects.get().status, "INTERRUPTED")
         self.assertEqual(Notification.objects.count(), 1)
-
-
-class LevelChangeTests(WorldTestCase):
-    def test_a_waiting_request_goes_on(self):
-        waiting = self.internship("PENDING_PROFESSOR", requested_at=datetime.now(UTC))
-        path = f"/api/offers/{self.offer.id}"
-        self.ok(self.admin, "PUT", path, offer_body(degreeLevel="MASTER"))
-        base = f"/api/internships/{waiting.id}"
-        made = self.ok(self.professor, "POST", base + "/approve")
-        self.assertEqual(made["status"], "PENDING_COMPANY")
-        self.assertEqual(self.ok(self.delegate, "POST", base + "/approve")["status"], "ACTIVE")
-        # But a new request checks the level.
-        other = make_offer(self.company, degree_level="MASTER")
-        self.refused(
-            self.other_student,
-            "POST",
-            "/api/internships",
-            409,
-            "DEGREE_LEVEL_MISMATCH",
-            {"offerId": str(other.id)},
-        )

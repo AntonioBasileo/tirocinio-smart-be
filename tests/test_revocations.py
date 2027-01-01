@@ -1,4 +1,5 @@
-"""A delegate replaced, or a professor deactivated, while a request of theirs is in progress.
+"""A host tutor or a promoter tutor deactivated, or an offer given to a colleague, while a request
+of theirs is in progress.
 
 Two moments are reproduced: just after the access token has been checked, and later, between the
 first check of the operation and its write. In the second case the revocation is inside the
@@ -7,35 +8,38 @@ transaction of the request, so the refusal undoes it too: only the writes of the
 
 from unittest import mock
 
-from tests.world import WorldTestCase, entry_body, make_entry, make_student, offer_body
-from tirocinio.models import (
-    Company,
+from tests.support import make_user
+from tests.world import WorldTestCase, entry_body, make_entry, make_trainee, offer_body
+from tirocinio_smart.models import (
     Feedback,
+    HostOrganization,
     Internship,
     Offer,
     Proposal,
     RegisterEntry,
+    Role,
 )
-from tirocinio.services import admin as admin_services
-from tirocinio.services.common import accounts as accounts_services
-from tirocinio.services.common import catalog as catalog_services
-from tirocinio.services.common import internships as internships_services
+from tirocinio_smart.services import admin as admin_services
+from tirocinio_smart.services.common import accounts as accounts_services
+from tirocinio_smart.services.common import catalog as catalog_services
+from tirocinio_smart.services.common import internships as internships_services
 
 CATALOG = (catalog_services, "lock_offer")
-COMPANY = (Company.objects, "select_for_update")
+HOST_TUTOR = (HostOrganization.objects, "select_for_update")
 INTERNSHIP = (Internship.objects, "select_for_update")
 AVAILABLE = (internships_services, "available_offer")
 
 
 def written():
-    """What the operations under test can change. Not the professor of an internship, which the
-    hand-over itself moves."""
+    """What the operations under test can change. Not the tutor of an offer nor of an
+    internship, which the hand-over itself moves."""
     rows = [
-        list(model.objects.order_by("pk").values())
-        for model in (Offer, RegisterEntry, Feedback, Proposal)
+        list(model.objects.order_by("pk").values()) for model in (RegisterEntry, Feedback, Proposal)
     ]
+    offers = Offer.objects.order_by("pk").values("pk", "title", "status", "required_hours")
+    rows.insert(0, list(offers))
     internships = Internship.objects.order_by("pk").values(
-        "pk", "status", "professor_approved_at", "completed_at", "rejection_reason"
+        "pk", "status", "completed_at", "rejection_reason"
     )
     return [*rows, list(internships)]
 
@@ -43,35 +47,43 @@ def written():
 class RevocationTestCase(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.third = make_student("s3@studenti.unisa.it", "0512100003", self.professor)
-        approved = "2026-01-01T00:00:00Z"
-        self.active = self.internship("ACTIVE", professor_approved_at=approved)
-        self.for_company = self.internship(
-            "PENDING_COMPANY",
-            self.other_student,
-            self.other_professor,
-            professor_approved_at=approved,
+        self.third = make_trainee("s3@studenti.ente.test", "0512100003", self.promoter_tutor)
+        self.active = self.internship("ACTIVE")
+        self.for_host_organization = self.internship(
+            "PENDING_HOST",
+            self.other_trainee,
+            self.other_promoter_tutor,
         )
-        self.for_professor = self.internship("PENDING_PROFESSOR", self.third)
+        self.for_promoter_tutor = self.internship("PENDING_PROMOTER", self.third)
+        self.colleague = make_user(
+            "collega@acme.test", Role.HOST_TUTOR, host_organization=self.host_organization
+        )
         self.base = f"/api/internships/{self.active.id}"
 
-    def replace_the_delegate(self):
-        delegate = {"email": "nuovo@acme.test", "first_name": "N", "last_name": "N"}
-        admin_services.replace_delegate(self.admin, str(self.company.id), delegate)
+    def deactivate_the_host_tutor(self):
+        admin_services.deactivate(self.admin, str(self.host_tutor.id), None, self.colleague.id)
 
-    def deactivate_the_professor(self):
-        admin_services.deactivate(self.admin, str(self.professor.id), self.other_professor.id)
+    def give_the_offer_away(self):
+        body = {name: getattr(self.offer, name) for name in ("title", "description", "status")}
+        body |= {"required_hours": self.offer.required_hours}
+        body |= {"hard_skills": [], "soft_skills": [], "location": None}
+        catalog_services.update_offer(self.admin, str(self.offer.id), self.colleague.id, body)
+
+    def deactivate_the_promoter_tutor(self):
+        admin_services.deactivate(
+            self.admin, str(self.promoter_tutor.id), self.other_promoter_tutor.id
+        )
 
     # The actions: what the request is, and where the second moment is.
 
-    def delegate_actions(self):
+    def host_tutor_actions(self):
         def entry():
             made = make_entry(self.active)
             return {"id": str(made.id), "version": 1}
 
-        waiting = f"/api/internships/{self.for_company.id}"
+        waiting = f"/api/internships/{self.for_host_organization.id}"
         return {
-            "create_offer": lambda: (("POST", "/api/offers", offer_body()), COMPANY, 201),
+            "create_offer": lambda: (("POST", "/api/offers", offer_body()), HOST_TUTOR, 201),
             "update_offer": lambda: (
                 ("PUT", f"/api/offers/{self.offer.id}", offer_body()),
                 CATALOG,
@@ -81,7 +93,7 @@ class RevocationTestCase(WorldTestCase):
             "reject": lambda: (("POST", waiting + "/reject", {"reason": "no"}), CATALOG, 200),
             "approve_entries": lambda: (
                 ("POST", self.base + "/register/approvals", {"entries": [entry()]}),
-                COMPANY,
+                HOST_TUTOR,
                 204,
             ),
             "reject_entry": lambda: (
@@ -90,13 +102,13 @@ class RevocationTestCase(WorldTestCase):
                     f"{self.base}/register/entries/{entry()['id']}/reject",
                     {"version": 1, "reason": "no"},
                 ),
-                COMPANY,
+                HOST_TUTOR,
                 204,
             ),
-            "feedback": lambda: (("POST", self.base + "/feedback", {"text": "x"}), COMPANY, 201),
+            "feedback": lambda: (("POST", self.base + "/feedback", {"text": "x"}), HOST_TUTOR, 201),
         }
 
-    def professor_actions(self):
+    def promoter_tutor_actions(self):
         def entry_path(**fields):
             return f"{self.base}/register/entries/{make_entry(self.active, **fields).id}"
 
@@ -105,8 +117,8 @@ class RevocationTestCase(WorldTestCase):
             body = {"approvedMinutes": 240}
             return ("POST", self.base + "/register/final-approval", body), INTERNSHIP, 204
 
-        waiting = f"/api/internships/{self.for_professor.id}"
-        proposal = {"studentId": str(self.student.id), "offerId": str(self.offer.id)}
+        waiting = f"/api/internships/{self.for_promoter_tutor.id}"
+        proposal = {"traineeId": str(self.trainee.id), "offerId": str(self.offer.id)}
         return {
             "approve": lambda: (("POST", waiting + "/approve", None), CATALOG, 200),
             "reject": lambda: (("POST", waiting + "/reject", {"reason": "no"}), CATALOG, 200),
@@ -146,7 +158,9 @@ class RevocationTestCase(WorldTestCase):
         with mock.patch.object(target, name, side_effect=meanwhile):
             response = self.call(user, *request)
         self.assertEqual(len(seen), 1, "the revocation never happened")
-        self.assertEqual(response.status_code, 404, response.content)
+        # A new offer has nothing to hide: the tutor is told they may not.
+        expected = 403 if request[:2] == ("POST", "/api/offers") else 404
+        self.assertEqual(response.status_code, expected, response.content)
         now = written()
         self.assertEqual(now[:-1], seen[0][:-1])
         self.assertEqual(now[-1], seen[0][-1])
@@ -186,7 +200,16 @@ for _name in (
     "reject_entry",
     "feedback",
 ):
-    _add_tests("delegate", "delegate_actions", "replace_the_delegate", "delegate", _name)
+    _add_tests("host_tutor", "host_tutor_actions", "deactivate_the_host_tutor", "host_tutor", _name)
+for _name in (
+    "update_offer",
+    "approve",
+    "reject",
+    "approve_entries",
+    "reject_entry",
+    "feedback",
+):
+    _add_tests("former_tutor", "host_tutor_actions", "give_the_offer_away", "host_tutor", _name)
 for _name in (
     "approve",
     "reject",
@@ -196,4 +219,10 @@ for _name in (
     "change_entry",
     "delete_entry",
 ):
-    _add_tests("professor", "professor_actions", "deactivate_the_professor", "professor", _name)
+    _add_tests(
+        "promoter_tutor",
+        "promoter_tutor_actions",
+        "deactivate_the_promoter_tutor",
+        "promoter_tutor",
+        _name,
+    )

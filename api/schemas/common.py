@@ -17,20 +17,19 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticCustomError
 
-from tirocinio.models import (
-    DegreeLevel,
+from tirocinio_smart.models import (
     Internship,
     Notification,
     Offer,
     RegisterEntry,
     Role,
 )
-from tirocinio.validators.common import MAX_PASSWORD_LENGTH
+from tirocinio_smart.validators.common import MAX_PASSWORD_LENGTH
 
 MAX_REQUIRED_HOURS = 10_000
 
 
-MAX_SKILLS_RECEIVED = 100  # Before duplicates and blanks are dropped (tirocinio.rules).
+MAX_SKILLS_RECEIVED = 100  # Before duplicates and blanks are dropped (tirocinio_smart.rules).
 
 
 # An absent optional text is null in the contract, never "".
@@ -162,10 +161,9 @@ class PasswordChange(Input):
 
 
 class OfferInput(Input):
-    company_id: UUID | None = None
+    host_tutor_id: UUID | None = None
     title: _text(200)
     description: _text(5000)
-    degree_level: DegreeLevel
     required_hours: Hours
     hard_skills: Skills
     soft_skills: Skills
@@ -174,13 +172,35 @@ class OfferInput(Input):
 
 
 class HourDefaults(Input):
-    bachelor: Hours
-    master: Hours
+    hours: Hours
 
 
 class HourDefaultsOutput(Output):
-    bachelor: int
-    master: int
+    hours: int
+
+
+class Features(Output):
+    feedback: bool
+    proposals: bool
+    recommendations: bool
+
+
+class Rules(Output):
+    trainee_code_required: bool
+    register_max_hours_per_day: int | None
+    register_weekends_allowed: bool
+    register_entry_deadline_days: int | None
+
+
+class AppConfig(Output):
+    """What the pages need to know, also before signing in."""
+
+    features: Features
+    rules: Rules
+
+
+class AppSettingsOutput(AppConfig):
+    version: int
 
 
 class PendingRequests(Output):
@@ -204,7 +224,7 @@ class PersonRef(Output):
     last_name: str
 
 
-class Professor(PersonRef):
+class PromoterTutor(PersonRef):
     email: str | None
 
 
@@ -219,20 +239,20 @@ class User(Output):
     first_name: str
     last_name: str
     role: Role
-    company_id: UUID | None
+    host_organization_id: UUID | None
 
 
-class CompanyRef(Output):
+class HostOrganizationRef(Output):
     id: UUID
     name: str
 
 
 class OfferOutput(Output):
     id: UUID
-    company: CompanyRef
+    host_organization: HostOrganizationRef
+    host_tutor: PersonRef
     title: str
     description: str
-    degree_level: DegreeLevel
     required_hours: int
     hard_skills: list[str]
     soft_skills: list[str]
@@ -240,44 +260,43 @@ class OfferOutput(Output):
     status: Offer.Status
 
 
-class StudentProfileOutput(Output):
+class TraineeProfileOutput(Output):
     id: UUID
     first_name: str
     last_name: str
     email: str
-    student_number: str
-    degree_level: DegreeLevel
+    trainee_code: str | None
     hard_skills: list[str]
     soft_skills: list[str]
-    professor: PersonRef | None
+    promoter_tutor: PersonRef | None
 
 
 class ProposalOutput(Output):
     id: UUID
-    student: PersonRef
-    professor: PersonRef
+    trainee: PersonRef
+    promoter_tutor: PersonRef
     offer: OfferOutput
     message: OptionalText
     created_at: datetime
 
 
-class InternshipStudent(PersonRef):
+class InternshipTrainee(PersonRef):
     email: str
 
 
 class InternshipOffer(Output):
     id: UUID
     title: str
-    degree_level: DegreeLevel
 
 
 class InternshipOutput(Output):
     id: UUID
     status: Internship.Status
-    student: InternshipStudent
-    professor: PersonRef
+    trainee: InternshipTrainee
+    promoter_tutor: PersonRef
+    host_tutor: PersonRef
     offer: InternshipOffer
-    company: CompanyRef
+    host_organization: HostOrganizationRef
     required_hours: int
     logged_minutes: int
     approved_minutes: int
@@ -310,7 +329,7 @@ class Entry(Output):
 
 class FinalApprovalOutput(Output):
     approved_at: datetime
-    professor_id: UUID
+    promoter_tutor_id: UUID
 
 
 class Register(Output):
@@ -327,8 +346,9 @@ class NotificationOutput(Output):
     type: Notification.Type
     internship_id: UUID | None
     offer_title: str | None
-    company_name: str | None
-    professor: PersonRef | None
+    host_organization_name: str | None
+    promoter_tutor: PersonRef | None
+    host_tutor: PersonRef | None
     administrator: PersonRef | None
     actor: PersonRef | None
     created_at: datetime

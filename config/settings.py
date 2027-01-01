@@ -57,17 +57,17 @@ INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "oauth2_provider",
-    "tirocinio",
+    "tirocinio_smart",
 ]
 
-AUTH_USER_MODEL = "tirocinio.User"
+AUTH_USER_MODEL = "tirocinio_smart.User"
 AUTH_PASSWORD_VALIDATORS = [
     {
         "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
         "OPTIONS": {"min_length": 8},
     },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
-    {"NAME": "tirocinio.validators.common.MaximumLengthValidator"},
+    {"NAME": "tirocinio_smart.validators.common.MaximumLengthValidator"},
 ]
 
 # The address of the front end as the browser sees it: the OAuth2 issuer. Never
@@ -101,21 +101,21 @@ LOGGING = {
     "disable_existing_loggers": False,
     "formatters": {"dated": {"format": "{asctime} {levelname} {name}: {message}", "style": "{"}},
     "handlers": {"stderr": {"class": "logging.StreamHandler", "formatter": "dated"}},
-    "loggers": {"tirocinio": {"handlers": ["stderr"], "level": "INFO"}},
+    "loggers": {"tirocinio_smart": {"handlers": ["stderr"], "level": "INFO"}},
 }
 
 # The only OAuth2 client: the Angular application (public, Authorization Code with PKCE).
 FRONTEND_CLIENT_ID = "tirocinio-smart-fe"
 
 OAUTH2_PROVIDER = {
-    "OAUTH2_VALIDATOR_CLASS": "tirocinio.oauth.Validator",
+    "OAUTH2_VALIDATOR_CLASS": "tirocinio_smart.oauth.Validator",
     "OIDC_ISS_ENDPOINT": FRONTEND_URL,
     "SCOPES": {"api": "Accesso a Tirocinio Smart"},
     "DEFAULT_SCOPES": ["api"],
     "PKCE_REQUIRED": True,
     "AUTHORIZATION_CODE_EXPIRE_SECONDS": 60,
     "ACCESS_TOKEN_EXPIRE_SECONDS": 10 * 60,
-    # LOGIN_LIFETIME_SECONDS is the stricter limit (tirocinio.oauth.Validator).
+    # LOGIN_LIFETIME_SECONDS is the stricter limit (tirocinio_smart.oauth.Validator).
     "REFRESH_TOKEN_EXPIRE_SECONDS": 8 * 60 * 60,
     "ROTATE_REFRESH_TOKEN": True,
     "REFRESH_TOKEN_REUSE_PROTECTION": True,

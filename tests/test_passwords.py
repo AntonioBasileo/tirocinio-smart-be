@@ -26,8 +26,8 @@ from tests.browser import Browser
 from tests.support import PASSWORD, frozen_at, later, make_user, pkce_pair
 from tests.test_sign_in import without_waiting
 from tests.world import WorldTestCase, database_rows, give_temporary_password
-from tirocinio.models import LoginSession, LoginThrottle, Role, User
-from tirocinio.services.common import accounts, temporary_passwords
+from tirocinio_smart.models import LoginSession, LoginThrottle, Role, User
+from tirocinio_smart.services.common import accounts, temporary_passwords
 
 FIRST = "/api/auth/first-password"
 NEW = "a brand new passphrase 42"
@@ -37,21 +37,21 @@ OTHER = "another brand new passphrase 43"
 class PasswordTestCase(WorldTestCase):
     def first(self, temporary, new=NEW, email=None, browser=None, **headers):
         body = {
-            "email": email or self.student.email,
+            "email": email or self.trainee.email,
             "temporaryPassword": temporary,
             "newPassword": new,
         }
         return (browser or Browser()).post(FIRST, json.dumps(body), headers=headers)
 
     def login(self, password, email=None, browser=None):
-        return (browser or Browser()).sign_in(email or self.student.email, password)
+        return (browser or Browser()).sign_in(email or self.trainee.email, password)
 
     def reset(self, user=None):
-        path = f"/api/users/{(user or self.student).id}/temporary-password"
+        path = f"/api/users/{(user or self.trainee).id}/temporary-password"
         return self.ok(self.admin, "POST", path)
 
     def stored(self, user=None):
-        return User.objects.get(pk=(user or self.student).pk)
+        return User.objects.get(pk=(user or self.trainee).pk)
 
     def assert_no_access(self, response):
         self.assertEqual(list(response.cookies), [])
@@ -60,17 +60,17 @@ class PasswordTestCase(WorldTestCase):
 
 class TemporarySignInTests(PasswordTestCase):
     def test_no_cookie_code_nor_token(self):
-        temporary = give_temporary_password(self.student)
+        temporary = give_temporary_password(self.trainee)
         browser = Browser()
         response = self.login(temporary, browser=browser)
         self.assert_problem(response, 403, "PASSWORD_CHANGE_REQUIRED")
         self.assert_no_access(response)
-        self.assertFalse(LoginSession.objects.filter(user=self.student).exists())
+        self.assertFalse(LoginSession.objects.filter(user=self.trainee).exists())
         location = self.authorize(pkce_pair()[1], browser=browser)["Location"]
         self.assertEqual(urlsplit(location).path, "/accedi")
 
     def test_who_does_not_know_the_password_learns_nothing(self):
-        give_temporary_password(self.student)
+        give_temporary_password(self.trainee)
         for password in ("wrong", PASSWORD):
             with self.subTest(password=password[:5]):
                 self.assert_problem(self.login(password), 401, "INVALID_CREDENTIALS")
@@ -81,9 +81,9 @@ class TemporarySignInTests(PasswordTestCase):
     def test_the_flag_alone_closes_every_access(self):
         """Also with cookie, code and tokens that no sign-out has removed."""
         browser = Browser()
-        tokens = self.tokens_for(self.student, browser)
+        tokens = self.tokens_for(self.trainee, browser)
         code = self.code_from_session(browser)
-        User.objects.filter(pk=self.student.pk).update(
+        User.objects.filter(pk=self.trainee.pk).update(
             temporary_password_expires_at=timezone.now() + timedelta(days=1)
         )
         self.assertEqual(self.get_me(tokens["access_token"]).status_code, 401)
@@ -93,10 +93,10 @@ class TemporarySignInTests(PasswordTestCase):
         self.assertEqual(urlsplit(location).path, "/accedi")
 
     def test_the_upgrade_of_the_hash_does_not_make_it_final(self):
-        give_temporary_password(self.student)
+        give_temporary_password(self.trainee)
         expires = self.stored().temporary_password_expires_at
         weak = make_password(PASSWORD, salt="a")  # A salt too short: rehashed at sign-in.
-        User.objects.filter(pk=self.student.pk).update(password=weak)
+        User.objects.filter(pk=self.trainee.pk).update(password=weak)
         self.assert_problem(self.login(PASSWORD), 403, "PASSWORD_CHANGE_REQUIRED")
         self.assertNotEqual(self.stored().password, weak)
         self.assertEqual(self.stored().temporary_password_expires_at, expires)
@@ -111,7 +111,7 @@ class TemporarySignInTests(PasswordTestCase):
         old = self.stored()
         chosen = self.stored()
         chosen.set_password(temporary)
-        User.objects.filter(pk=self.student.pk).update(temporary_password_expires_at=None)
+        User.objects.filter(pk=self.trainee.pk).update(temporary_password_expires_at=None)
         old.save()  # Read while temporary: it must not make the password temporary again.
         self.assertIsNone(self.stored().temporary_password_expires_at)
 
@@ -127,7 +127,7 @@ class TemporarySignInTests(PasswordTestCase):
 class FirstPasswordTests(PasswordTestCase):
     def setUp(self):
         super().setUp()
-        self.temporary = give_temporary_password(self.student)
+        self.temporary = give_temporary_password(self.trainee)
 
     def assert_temporary_still(self):
         self.assert_problem(self.login(self.temporary), 403, "PASSWORD_CHANGE_REQUIRED")
@@ -136,7 +136,7 @@ class FirstPasswordTests(PasswordTestCase):
         browser = Browser()
         response = self.first(self.temporary, browser=browser)
         self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()["email"], self.student.email)
+        self.assertEqual(response.json()["email"], self.trainee.email)
         self.assertEqual(list(response.cookies), [COOKIE])
         self.assertFalse(self.stored().must_change_password)
         self.assertEqual(self.exchange(*self.code_from_session(browser)).status_code, 200)
@@ -181,13 +181,13 @@ class FirstPasswordTests(PasswordTestCase):
         self.assertEqual(self.first(self.temporary, "Zq9!" * 32).status_code, 200)
 
     def test_unknown_wrong_and_deactivated_answer_alike_with_the_same_work(self):
-        make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
+        make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
         answers, work = [], []
         real = MD5PasswordHasher.encode
         for email, password in (
-            (self.student.email, "wrong"),
-            ("nobody@studenti.unisa.it", self.temporary),
-            ("off@unisa.it", PASSWORD),
+            (self.trainee.email, "wrong"),
+            ("nobody@studenti.ente.test", self.temporary),
+            ("off@ente.test", PASSWORD),
             ("not an email", "x"),
         ):
             with mock.patch.object(
@@ -206,7 +206,7 @@ class FirstPasswordTests(PasswordTestCase):
         self.assert_problem(response, 403, "CSRF_FAILED")
         response = Browser().post(FIRST, "{}", "text/plain")
         self.assert_problem(response, 415, "UNSUPPORTED_MEDIA_TYPE")
-        for body in ({}, {"email": self.student.email, "password": NEW}):
+        for body in ({}, {"email": self.trainee.email, "password": NEW}):
             with self.subTest(body=body):
                 response = Browser().post(FIRST, json.dumps(body))
                 self.assert_problem(response, 422, "VALIDATION_ERROR")
@@ -225,7 +225,7 @@ class FirstPasswordTests(PasswordTestCase):
     def test_attempts_per_address_over_all_accounts(self):
         with mock.patch.object(accounts, "MAX_ADDRESS_ATTEMPTS", 2):
             for index in range(2):
-                response = self.first("wrong", email=f"x{index}@unisa.it")
+                response = self.first("wrong", email=f"x{index}@ente.test")
                 self.assert_problem(response, 401, "INVALID_CREDENTIALS")
             self.assert_problem(self.first(self.temporary), 429, "TOO_MANY_REQUESTS")
 
@@ -256,7 +256,7 @@ class FirstPasswordTests(PasswordTestCase):
 
     def test_a_twin_request_wins(self):
         self.meanwhile(
-            lambda: temporary_passwords.choose(self.student.email, self.temporary, NEW, "192.0.2.9")
+            lambda: temporary_passwords.choose(self.trainee.email, self.temporary, NEW, "192.0.2.9")
         )
         self.assertTrue(self.stored().check_password(NEW))
 
@@ -268,14 +268,14 @@ class FirstPasswordTests(PasswordTestCase):
 
     def test_a_deactivation_meanwhile(self):
         self.meanwhile(
-            lambda: User.objects.filter(pk=self.student.pk).update(status=User.Status.DISABLED)
+            lambda: User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
         )
         self.assertTrue(self.stored().check_password(self.temporary))
 
 
 class NewTemporaryPasswordTests(PasswordTestCase):
     def test_every_access_ends_and_the_old_password_is_refused(self):
-        for user in (self.student, self.professor, self.delegate):
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             with self.subTest(role=user.role):
                 browser = Browser()
                 tokens = self.tokens_for(user, browser)
@@ -294,7 +294,7 @@ class NewTemporaryPasswordTests(PasswordTestCase):
                 self.assertEqual(response.status_code, 200, response.content)
 
     def test_another_administrator_too(self):
-        second = make_user("admin2@unisa.it", Role.ADMIN)
+        second = make_user("admin2@ente.test", Role.ADMIN)
         self.assertTrue(self.reset(second)["user"]["mustChangePassword"])
 
     def test_a_new_one_replaces_the_previous_one(self):
@@ -304,7 +304,7 @@ class NewTemporaryPasswordTests(PasswordTestCase):
         self.assertEqual(self.first(second).status_code, 200)
 
     def test_refused_for_oneself_and_the_deactivated(self):
-        off = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
+        off = make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
         for user, code in ((self.admin, "CANNOT_RESET_SELF"), (off, "USER_DEACTIVATED")):
             with self.subTest(code=code):
                 before = self.stored(user).password
@@ -313,17 +313,17 @@ class NewTemporaryPasswordTests(PasswordTestCase):
                 self.assertEqual(self.stored(user).password, before)
 
     def test_only_the_administrator(self):
-        path = f"/api/users/{self.other_student.id}/temporary-password"
-        for user in (self.student, self.professor, self.delegate):
+        path = f"/api/users/{self.other_trainee.id}/temporary-password"
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             self.refused(user, "POST", path, 403, "FORBIDDEN")
-        self.assertFalse(self.stored(self.other_student).must_change_password)
+        self.assertFalse(self.stored(self.other_trainee).must_change_password)
 
     def test_who_was_slowed_down_or_locked_out_of_the_change_can_go_on(self):
         for n in range(12):
             self.login("wrong", browser=Browser(f"198.51.100.{n}"))
-        self.assertGreater(accounts.login_delay(self.student.email), 0)
+        self.assertGreater(accounts.login_delay(self.trainee.email), 0)
         self.reset()
-        self.assertEqual(accounts.login_delay(self.student.email), 0)
+        self.assertEqual(accounts.login_delay(self.trainee.email), 0)
 
     def test_who_was_refused_for_too_many_attempts_uses_the_new_one_at_once(self):
         """What temporary_passwords is given for: a forgotten password, often tried too much."""
@@ -376,7 +376,7 @@ class UnlockTests(PasswordTestCase):
         for address in self.NETWORKS:
             response = self.login(temporary, browser=Browser(address))
             self.assert_problem(response, 403, "PASSWORD_CHANGE_REQUIRED")
-        self.assertEqual(accounts.login_delay(self.student.email), 0)
+        self.assertEqual(accounts.login_delay(self.trainee.email), 0)
         browser = Browser(self.NETWORKS[0])
         self.assertEqual(self.first(temporary, browser=browser).status_code, 200)
         tokens = self.exchange(*self.code_from_session(browser)).json()
@@ -385,59 +385,59 @@ class UnlockTests(PasswordTestCase):
         self.assertEqual(response.status_code, 204, response.content)
 
     def test_a_reset_from_every_network_and_the_change_of_password(self):
-        self.lock_the_change(self.student)
-        self.lock(self.student)
+        self.lock_the_change(self.trainee)
+        self.lock(self.trainee)
         self.assert_unlocked(self.reset()["temporaryPassword"])
 
     def test_a_reactivation_too(self):
-        self.lock_the_change(self.student)
-        self.lock(self.student)
-        User.objects.filter(pk=self.student.pk).update(status=User.Status.DISABLED)
-        path = f"/api/users/{self.student.id}/reactivate"
+        self.lock_the_change(self.trainee)
+        self.lock(self.trainee)
+        User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
+        path = f"/api/users/{self.trainee.id}/reactivate"
         self.assert_unlocked(self.ok(self.admin, "POST", path)["temporaryPassword"])
 
     def test_another_account_locked_from_the_same_networks_stays_locked(self):
-        self.lock(self.student)
-        self.lock(self.other_student)
-        self.lock_the_change(self.professor)
+        self.lock(self.trainee)
+        self.lock(self.other_trainee)
+        self.lock_the_change(self.promoter_tutor)
         self.reset()
-        self.assert_locked(self.other_student)
+        self.assert_locked(self.other_trainee)
         self.assert_problem(
-            self.change(self.bearer(self.professor), PASSWORD), 429, "TOO_MANY_REQUESTS"
+            self.change(self.bearer(self.promoter_tutor), PASSWORD), 429, "TOO_MANY_REQUESTS"
         )
 
     def test_the_limit_of_the_address_stays(self):
         address = "198.51.100.9"
         with mock.patch.object(accounts, "MAX_ADDRESS_ATTEMPTS", 5):
-            self.lock(self.student, (address,))
+            self.lock(self.trainee, (address,))
             temporary = self.reset()["temporaryPassword"]
             response = self.first(temporary, browser=Browser(address))
             self.assert_problem(response, 429, "TOO_MANY_REQUESTS")
             self.assertEqual(self.first(temporary, browser=Browser("192.0.2.77")).status_code, 200)
 
     def test_nobody_else_can_forget_the_attempts(self):
-        self.lock(self.student)
-        path = f"/api/users/{self.student.id}/temporary-password"
-        for user in (self.other_student, self.professor, self.delegate):
+        self.lock(self.trainee)
+        path = f"/api/users/{self.trainee.id}/temporary-password"
+        for user in (self.other_trainee, self.promoter_tutor, self.host_tutor):
             self.refused(user, "POST", path, 403, "FORBIDDEN")
         self.assert_problem(self.call(None, "POST", path), 401, "UNAUTHENTICATED")
         # Successes elsewhere, of the same account and of another one, unlock nothing.
-        for email in (self.student.email, self.other_student.email):
+        for email in (self.trainee.email, self.other_trainee.email):
             self.assertEqual(self.login(PASSWORD, email, Browser("192.0.2.88")).status_code, 200)
-        self.assert_locked(self.student)
+        self.assert_locked(self.trainee)
 
     def test_a_refused_or_undone_reset_unlocks_nothing(self):
-        self.lock(self.student)
+        self.lock(self.trainee)
         with (
-            mock.patch("tirocinio.services.admin.managed_users", side_effect=RuntimeError),
+            mock.patch("tirocinio_smart.services.admin.managed_users", side_effect=RuntimeError),
             self.assertLogs("api.main", "ERROR"),
         ):
-            path = f"/api/users/{self.student.id}/temporary-password"
+            path = f"/api/users/{self.trainee.id}/temporary-password"
             self.ok(self.admin, "POST", path, status=500)
-        self.assert_locked(self.student)
+        self.assert_locked(self.trainee)
 
     def test_no_public_endpoint_gives_more_than_five_attempts(self):
-        temporary = give_temporary_password(self.student)
+        temporary = give_temporary_password(self.trainee)
         for attempt, ip in ((self.login, "192.0.2.21"), (self.first, "192.0.2.22")):
             with self.subTest(endpoint=attempt.__name__):
                 address = Browser(ip)
@@ -449,23 +449,23 @@ class UnlockTests(PasswordTestCase):
                 ):
                     self.assert_problem(response, 429, "TOO_MANY_REQUESTS")
 
-    def test_an_erased_student_leaves_no_counter(self):
-        self.lock_the_change(self.student)
-        self.lock(self.student)
+    def test_an_erased_trainee_leaves_no_counter(self):
+        self.lock_the_change(self.trainee)
+        self.lock(self.trainee)
         before = set(LoginThrottle.objects.exclude(account="").values_list("pk", flat=True))
         self.assertEqual(len(before), len(self.NETWORKS) + 1)
-        self.login("wrong", self.other_student.email)
+        self.login("wrong", self.other_trainee.email)
         kept = set(LoginThrottle.objects.values_list("pk", flat=True)) - before
 
-        path = f"/api/users/{self.student.id}/erase"
-        self.ok(self.admin, "POST", path, {"confirmEmail": self.student.email}, 204)
+        path = f"/api/users/{self.trainee.id}/erase"
+        self.ok(self.admin, "POST", path, {"confirmEmail": self.trainee.email}, 204)
 
         # Left: the counters of the addresses and those of the other account. The one that only
         # measures the delay of the erased account is gone too.
         left = set(LoginThrottle.objects.values_list("pk", flat=True))
         self.assertEqual(left & before, set())
         self.assertLessEqual(left, kept)
-        digest = hashlib.sha256(f"user:{self.student.pk}".encode()).hexdigest()
+        digest = hashlib.sha256(f"user:{self.trainee.pk}".encode()).hexdigest()
         self.assertFalse(LoginThrottle.objects.filter(Q(pk=digest) | Q(account=digest)).exists())
 
 
@@ -480,12 +480,12 @@ class SaveOfAnOldInstanceTests(PasswordTestCase):
     def test_read_before_a_reset(self):
         for how, read in (
             ("get", self.stored),
-            ("only", lambda: User.objects.only("pk", "email", "status").get(pk=self.student.pk)),
-            ("created", lambda: self.student),
+            ("only", lambda: User.objects.only("pk", "email", "status").get(pk=self.trainee.pk)),
+            ("created", lambda: self.trainee),
         ):
             with self.subTest(how=how):
-                User.objects.filter(pk=self.student.pk).update(
-                    password=self.student.password, temporary_password_expires_at=None
+                User.objects.filter(pk=self.trainee.pk).update(
+                    password=self.trainee.password, temporary_password_expires_at=None
                 )
                 stale = read()
                 temporary = give_temporary_password(self.stored())
@@ -524,7 +524,7 @@ class SaveOfAnOldInstanceTests(PasswordTestCase):
             (assign, lambda user: user.check_password(OTHER)),
             (User.set_unusable_password, lambda user: not user.has_usable_password()),
         ):
-            for read in (self.stored, lambda: make_user(f"{secrets.token_hex(4)}@unisa.it")):
+            for read in (self.stored, lambda: make_user(f"{secrets.token_hex(4)}@ente.test")):
                 with self.subTest(change=change.__name__):
                     user = read()
                     change(user)
@@ -586,10 +586,10 @@ class SecrecyTests(PasswordTestCase):
 
         with (
             mock.patch.object(temporary_passwords, "issue", side_effect=issue),
-            mock.patch("tirocinio.services.admin.reset_attempts", side_effect=RuntimeError),
+            mock.patch("tirocinio_smart.services.admin.reset_attempts", side_effect=RuntimeError),
             self.assertLogs(level="DEBUG") as logs,
         ):
-            path = f"/api/users/{self.student.id}/temporary-password"
+            path = f"/api/users/{self.trainee.id}/temporary-password"
             response = self.call(self.admin, "POST", path)
         self.assertEqual(response.status_code, 500)
         formatter = logging.Formatter()
@@ -618,11 +618,11 @@ class ServerPasswordTests(PasswordTestCase):
             call_command(
                 "createsuperuser",
                 interactive=False,
-                email="root@unisa.it",
+                email="root@ente.test",
                 first_name="A",
                 last_name="B",
                 stdout=StringIO(),
             )
-        user = User.objects.get(email="root@unisa.it")
+        user = User.objects.get(email="root@ente.test")
         self.assertEqual((user.role, user.must_change_password), (Role.ADMIN, False))
         self.assertEqual(self.login(password, user.email).status_code, 200)

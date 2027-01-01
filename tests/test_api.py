@@ -15,14 +15,15 @@ from fastapi.routing import iter_route_contexts
 from api.main import create_app
 from api.security import SecuredRoute, access_of, authenticated
 from tests.browser import Browser, run_asgi
-from tests.support import FORM, OAuthTestCase, make_company, make_user
-from tirocinio.models import Role
-from tirocinio.rules import RuleViolation
+from tests.support import FORM, OAuthTestCase, make_host_organization, make_user
+from tirocinio_smart.models import Role
+from tirocinio_smart.rules import RuleViolation
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # What must be reachable without a token: how one is obtained or given up.
 EXPECTED_PUBLIC = {
+    ("GET", "/api/app-config"),
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/logout"),
     ("POST", "/api/auth/first-password"),
@@ -66,12 +67,15 @@ EXPECTED_PROTECTED = {
     ("POST", "/api/users/{user_id}/deactivate"),
     ("POST", "/api/users/{user_id}/reactivate"),
     ("POST", "/api/users/{user_id}/erase"),
-    ("PUT", "/api/users/{user_id}/student-number"),
-    ("GET", "/api/companies"),
-    ("POST", "/api/companies"),
-    ("PUT", "/api/companies/{company_id}/agreement"),
-    ("PUT", "/api/companies/{company_id}/delegate"),
-    ("GET", "/api/companies/{company_id}/pending-requests"),
+    ("PUT", "/api/users/{user_id}/trainee-code"),
+    ("GET", "/api/host-organizations"),
+    ("POST", "/api/host-organizations"),
+    ("PUT", "/api/host-organizations/{host_organization_id}/agreement"),
+    ("GET", "/api/host-organizations/{host_organization_id}/tutors"),
+    ("POST", "/api/host-organizations/{host_organization_id}/tutors"),
+    ("GET", "/api/settings/app"),
+    ("PUT", "/api/settings/app"),
+    ("GET", "/api/host-organizations/{host_organization_id}/pending-requests"),
     ("GET", "/api/offers"),
     ("GET", "/api/offers/{offer_id}"),
     ("GET", "/api/offers/{offer_id}/pending-requests"),
@@ -79,15 +83,15 @@ EXPECTED_PROTECTED = {
     ("PUT", "/api/offers/{offer_id}"),
     ("GET", "/api/settings/internship-hours"),
     ("PUT", "/api/settings/internship-hours"),
-    ("GET", "/api/professors"),
-    ("GET", "/api/me/student-profile"),
-    ("PUT", "/api/me/student-profile"),
-    ("GET", "/api/students"),
-    ("GET", "/api/students/{student_id}"),
+    ("GET", "/api/promoter-tutors"),
+    ("GET", "/api/me/trainee-profile"),
+    ("PUT", "/api/me/trainee-profile"),
+    ("GET", "/api/trainees"),
+    ("GET", "/api/trainees/{trainee_id}"),
     ("GET", "/api/proposals"),
     ("POST", "/api/proposals"),
     ("GET", "/api/me/recommendations"),
-    ("GET", "/api/students/{student_id}/recommendations"),
+    ("GET", "/api/trainees/{trainee_id}/recommendations"),
     ("GET", "/api/internships"),
     ("GET", "/api/internships/{internship_id}"),
     ("POST", "/api/internships"),
@@ -128,8 +132,13 @@ class MeTests(OAuthTestCase):
     def test_body_for_each_role(self):
         for index, role in enumerate(Role):
             with self.subTest(role=role):
-                user = make_user(f"user{index}@example.test", role)
-                company = make_company(user) if role == Role.COMPANY else None
+                email = f"user{index}@example.test"
+                host_organization = None
+                if role == Role.HOST_TUTOR:
+                    host_organization = make_host_organization(email)
+                    user = host_organization.host_tutor
+                else:
+                    user = make_user(email, role)
                 self.assertEqual(
                     self.me_of(user),
                     {
@@ -138,14 +147,11 @@ class MeTests(OAuthTestCase):
                         "firstName": "Mario",
                         "lastName": "Rossi",
                         "role": role.value,
-                        "companyId": str(company.id) if company else None,
+                        "hostOrganizationId": str(host_organization.id)
+                        if host_organization
+                        else None,
                     },
                 )
-
-    def test_company_id_only_for_the_company_role(self):
-        user = make_user("x@example.test", Role.PROFESSOR)
-        make_company(user)
-        self.assertIsNone(self.me_of(user)["companyId"])
 
     def test_the_sign_in_cookie_does_not_authenticate_the_api(self):
         user = make_user()
@@ -321,7 +327,7 @@ class InterceptorTests(OAuthTestCase):
 
 class RemovedEndpointTests(OAuthTestCase):
     def test_not_found_with_a_valid_token_and_closed_without(self):
-        admin = make_user("admin@unisa.it", Role.ADMIN)
+        admin = make_user("admin@ente.test", Role.ADMIN)
         token = self.tokens_for(admin, Browser())["access_token"]
         headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
         for method, path in REMOVED:
@@ -376,7 +382,7 @@ class FastApiOnlyTests(SimpleTestCase):
             r"django\.(views|urls|shortcuts|template|middleware|forms|contrib\.auth\.views"
             r"|core\.handlers|core\.asgi|core\.wsgi)|oauth2_provider\.(views|urls)"
         )
-        for folder in ("api", "config", "tirocinio"):
+        for folder in ("api", "config", "tirocinio_smart"):
             for path in (ROOT / folder).rglob("*.py"):
                 if "migrations" in path.parts:
                     continue

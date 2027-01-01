@@ -6,7 +6,7 @@ from pathlib import Path
 from django.test import SimpleTestCase
 
 ROOT = Path(__file__).resolve().parent.parent
-APPLICATION = ["manage.py", "api", "config", "tirocinio"]
+APPLICATION = ["manage.py", "api", "config", "tirocinio_smart", "scripts"]
 APPROVED_BASE = (
     "python:3.14.11-slim-trixie"
     "@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0"
@@ -43,3 +43,10 @@ class ImageTests(SimpleTestCase):
         froms = [rule.split()[1] for rule in rules if rule.startswith("FROM ")]
         self.assertEqual(froms, ["${PYTHON_IMAGE}"] * 2)
         self.assertEqual([r for r in rules if r.startswith("USER ")], ["USER 10001:10001"])
+
+    def test_the_container_starts_the_script(self):
+        # Exec form, so that the script is the first process and receives the signals.
+        rules = lines("Dockerfile")
+        started = [r for r in rules if r.startswith(("CMD", "ENTRYPOINT"))]
+        self.assertEqual(started, ['CMD ["sh", "scripts/start.sh"]'])
+        self.assertTrue((ROOT / "scripts" / "start.sh").is_file())

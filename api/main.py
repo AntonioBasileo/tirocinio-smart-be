@@ -13,9 +13,9 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from tirocinio.models import Role
-from tirocinio.rules import RuleViolation
-from tirocinio.services.common.accounts import TooManyAttempts, WeakPassword
+from tirocinio_smart.models import Role
+from tirocinio_smart.rules import RuleViolation
+from tirocinio_smart.services.common.accounts import TooManyAttempts, WeakPassword
 
 from .access_log import redact_access_log
 from .auth import AuthMiddleware
@@ -141,7 +141,11 @@ def _register_error_handlers(app: FastAPI) -> None:
     def rule_violation(_request: Request, error: RuleViolation) -> JSONResponse:
         status, detail = RULE_ERRORS.get(error.code, (422, "Dati non validi"))
         errors = [{"field": error.field, "code": error.field_code}] if error.field else None
-        return problem(status, error.code, detail, errors=errors)
+        if error.limit is not None:
+            detail = detail.format(limit=error.limit)
+            if error.limit == 1:
+                detail = detail.replace("1 ore", "1 ora")
+        return problem(status, error.code, detail, errors=errors, limit=error.limit)
 
     @app.exception_handler(WeakPassword)
     def weak_password(_request: Request, error: WeakPassword) -> JSONResponse:

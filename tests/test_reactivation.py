@@ -6,7 +6,7 @@ import secrets
 from tests.browser import Browser
 from tests.support import PASSWORD, later, make_user
 from tests.world import WorldTestCase
-from tirocinio.models import Role, User
+from tirocinio_smart.models import Role, User
 
 NEW_PASSWORD = secrets.token_urlsafe(16)
 
@@ -17,8 +17,8 @@ class ReactivationTests(WorldTestCase):
 
     def deactivate(self, user):
         body = {}
-        if user == self.professor:
-            body = {"replacementProfessorId": str(self.other_professor.id)}
+        if user == self.promoter_tutor:
+            body = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
         return self.post(user, "deactivate", body)
 
     def first_password(self, user, temporary):
@@ -26,7 +26,7 @@ class ReactivationTests(WorldTestCase):
         return Browser().post("/api/auth/first-password", json.dumps(body))
 
     def test_nothing_of_before_works_until_a_new_password_is_chosen(self):
-        for user in (self.professor, make_user("admin2@unisa.it", Role.ADMIN)):
+        for user in (self.promoter_tutor, make_user("admin2@ente.test", Role.ADMIN)):
             with self.subTest(role=user.role):
                 self.check(user)
 
@@ -57,33 +57,35 @@ class ReactivationTests(WorldTestCase):
         self.assertEqual(self.get_me(tokens["access_token"]).status_code, 401)
 
     def test_the_temporary_password_expires_and_another_one_can_be_given(self):
-        self.deactivate(self.professor)
-        first = self.post(self.professor, "reactivate")["temporaryPassword"]
+        self.deactivate(self.promoter_tutor)
+        first = self.post(self.promoter_tutor, "reactivate")["temporaryPassword"]
         with later(days=7, seconds=5):
-            response = self.first_password(self.professor, first)
+            response = self.first_password(self.promoter_tutor, first)
             self.assert_problem(response, 403, "TEMPORARY_PASSWORD_EXPIRED")
-        second = self.post(self.professor, "temporary-password")["temporaryPassword"]
-        self.assert_problem(self.first_password(self.professor, first), 401, "INVALID_CREDENTIALS")
-        self.assertEqual(self.first_password(self.professor, second).status_code, 200)
+        second = self.post(self.promoter_tutor, "temporary-password")["temporaryPassword"]
+        self.assert_problem(
+            self.first_password(self.promoter_tutor, first), 401, "INVALID_CREDENTIALS"
+        )
+        self.assertEqual(self.first_password(self.promoter_tutor, second).status_code, 200)
 
     def test_deactivating_again_kills_the_temporary_password(self):
-        self.deactivate(self.professor)
-        temporary = self.post(self.professor, "reactivate")["temporaryPassword"]
-        self.post(self.professor, "deactivate", {})
+        self.deactivate(self.promoter_tutor)
+        temporary = self.post(self.promoter_tutor, "reactivate")["temporaryPassword"]
+        self.post(self.promoter_tutor, "deactivate", {})
         self.assert_problem(
-            self.first_password(self.professor, temporary), 401, "INVALID_CREDENTIALS"
+            self.first_password(self.promoter_tutor, temporary), 401, "INVALID_CREDENTIALS"
         )
-        self.assertEqual(Browser().sign_in(self.professor.email, temporary).status_code, 401)
+        self.assertEqual(Browser().sign_in(self.promoter_tutor.email, temporary).status_code, 401)
         self.refused(
             self.admin,
             "POST",
-            f"/api/users/{self.professor.id}/temporary-password",
+            f"/api/users/{self.promoter_tutor.id}/temporary-password",
             409,
             "USER_DEACTIVATED",
         )
 
     def test_a_never_used_account_can_come_back(self):
-        user = make_user("new@unisa.it", Role.PROFESSOR)
+        user = make_user("new@ente.test", Role.PROMOTER_TUTOR)
         User.objects.filter(pk=user.pk).update(password="!unusable")  # noqa: S106
         self.deactivate(user)
         temporary = self.post(user, "reactivate")["temporaryPassword"]

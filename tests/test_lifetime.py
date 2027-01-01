@@ -8,7 +8,7 @@ from oauth2_provider.models import get_access_token_model
 
 from api.auth import COOKIE
 from tests.support import OAuthTestCase, frozen_at, make_user, pkce_pair
-from tirocinio.models import AccessEpoch, CodeLogin, LoginSession, RefreshFamily
+from tirocinio_smart.models import AccessEpoch, CodeLogin, LoginSession, RefreshFamily
 
 EIGHT_HOURS = timedelta(hours=8)
 SECOND = timedelta(seconds=1)

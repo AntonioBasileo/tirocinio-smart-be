@@ -4,7 +4,8 @@
 !requirements.txt
 !api
 !config
-!tirocinio
+!tirocinio_smart
+!scripts
 
 # Left out also inside the directories above.
 **/.env*

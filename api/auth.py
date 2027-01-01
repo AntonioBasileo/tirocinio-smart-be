@@ -12,8 +12,8 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from tirocinio.models import User
-from tirocinio.services.common import accounts as accounts_services
+from tirocinio_smart.models import User
+from tirocinio_smart.services.common import accounts as accounts_services
 
 from .errors import http_problem, problem
 from .security import CHECKED_ROUTE, Access, access_of, find_route

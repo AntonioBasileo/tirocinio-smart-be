@@ -57,7 +57,7 @@ class EnvFileTestCase(SimpleTestCase):
         base = Path(folder.name).resolve()
         self.project, self.elsewhere = base / "project", base / "elsewhere"
         self.elsewhere.mkdir()
-        for name in ("api", "config", "tirocinio"):
+        for name in ("api", "config", "tirocinio_smart"):
             shutil.copytree(
                 ROOT / name, self.project / name, ignore=shutil.ignore_patterns("__pycache__")
             )

@@ -9,7 +9,7 @@ from api.main import create_app
 from api.security import access_of
 from tests.test_api import EXPECTED_PROTECTED, EXPECTED_PUBLIC, declared_routes
 from tests.world import WorldTestCase, entry_body, make_entry, offer_body
-from tirocinio.models import (
+from tirocinio_smart.models import (
     Feedback,
     Internship,
     Notification,
@@ -20,7 +20,7 @@ from tirocinio.models import (
     User,
 )
 
-S, P, C, A = Role.STUDENT, Role.PROFESSOR, Role.COMPANY, Role.ADMIN
+S, P, C, A = Role.TRAINEE, Role.PROMOTER_TUTOR, Role.HOST_TUTOR, Role.ADMIN
 ALL = (S, P, C, A)
 
 MATRIX = {
@@ -32,12 +32,15 @@ MATRIX = {
     ("POST", "/api/users/{user_id}/deactivate"): (A,),
     ("POST", "/api/users/{user_id}/reactivate"): (A,),
     ("POST", "/api/users/{user_id}/erase"): (A,),
-    ("PUT", "/api/users/{user_id}/student-number"): (A,),
-    ("GET", "/api/companies"): (A,),
-    ("POST", "/api/companies"): (A,),
-    ("PUT", "/api/companies/{company_id}/agreement"): (A,),
-    ("PUT", "/api/companies/{company_id}/delegate"): (A,),
-    ("GET", "/api/companies/{company_id}/pending-requests"): (A,),
+    ("PUT", "/api/users/{user_id}/trainee-code"): (A,),
+    ("GET", "/api/host-organizations"): (A,),
+    ("POST", "/api/host-organizations"): (A,),
+    ("PUT", "/api/host-organizations/{host_organization_id}/agreement"): (A,),
+    ("GET", "/api/host-organizations/{host_organization_id}/tutors"): (A,),
+    ("POST", "/api/host-organizations/{host_organization_id}/tutors"): (A,),
+    ("GET", "/api/settings/app"): (A,),
+    ("PUT", "/api/settings/app"): (A,),
+    ("GET", "/api/host-organizations/{host_organization_id}/pending-requests"): (A,),
     ("GET", "/api/offers"): ALL,
     ("GET", "/api/offers/{offer_id}"): ALL,
     ("GET", "/api/offers/{offer_id}/pending-requests"): (C, A),
@@ -45,15 +48,15 @@ MATRIX = {
     ("PUT", "/api/offers/{offer_id}"): (C, A),
     ("GET", "/api/settings/internship-hours"): ALL,
     ("PUT", "/api/settings/internship-hours"): (A,),
-    ("GET", "/api/professors"): (S, A),
-    ("GET", "/api/me/student-profile"): (S,),
-    ("PUT", "/api/me/student-profile"): (S,),
-    ("GET", "/api/students"): (P,),
-    ("GET", "/api/students/{student_id}"): (P,),
+    ("GET", "/api/promoter-tutors"): (S, A),
+    ("GET", "/api/me/trainee-profile"): (S,),
+    ("PUT", "/api/me/trainee-profile"): (S,),
+    ("GET", "/api/trainees"): (P,),
+    ("GET", "/api/trainees/{trainee_id}"): (P,),
     ("GET", "/api/proposals"): (S, P),
     ("POST", "/api/proposals"): (P,),
     ("GET", "/api/me/recommendations"): (S,),
-    ("GET", "/api/students/{student_id}/recommendations"): (P,),
+    ("GET", "/api/trainees/{trainee_id}/recommendations"): (P,),
     ("GET", "/api/internships"): ALL,
     ("GET", "/api/internships/{internship_id}"): ALL,
     ("POST", "/api/internships"): (S,),
@@ -102,7 +105,7 @@ class RoleMatrixTests(WorldTestCase):
                 self.assert_problem(response, 401, "UNAUTHENTICATED")
 
     def test_every_route_with_every_role(self):
-        users = {S: self.student, P: self.professor, C: self.delegate, A: self.admin}
+        users = {S: self.trainee, P: self.promoter_tutor, C: self.host_tutor, A: self.admin}
         for (method, path), allowed in MATRIX.items():
             for role, user in users.items():
                 body = {} if method in ("POST", "PUT") else None
@@ -118,7 +121,7 @@ class RoleMatrixTests(WorldTestCase):
 class OwnershipTests(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.active = self.internship("ACTIVE", professor_approved_at="2026-01-01T00:00:00Z")
+        self.active = self.internship("ACTIVE")
         self.entry = make_entry(self.active)
 
     def assert_hidden(self, user, method, path, ids, body=None):
@@ -143,52 +146,52 @@ class OwnershipTests(WorldTestCase):
         rejection = {"version": 1, "reason": "no"}
         users = [
             self.bearer(user)
-            for user in (self.other_student, self.other_professor, self.other_delegate)
+            for user in (self.other_trainee, self.other_promoter_tutor, self.other_host_tutor)
         ]
         self.assertEqual(len(users), 3)
         before = self.snapshot()
-        for user in (self.other_student, self.other_professor, self.other_delegate):
+        for user in (self.other_trainee, self.other_promoter_tutor, self.other_host_tutor):
             self.assert_hidden(user, "GET", base, ids)
             self.assert_hidden(user, "GET", base + "/register", ids)
-        for user in (self.other_professor, self.other_delegate):
+        for user in (self.other_promoter_tutor, self.other_host_tutor):
             self.assert_hidden(user, "POST", base + "/approve", ids)
             self.assert_hidden(user, "POST", base + "/reject", ids, {"reason": "no"})
             self.assert_hidden(user, "GET", base + "/feedback", ids)
-        self.assert_hidden(self.other_student, "POST", base + "/cancel", ids)
-        for user in (self.other_student, self.other_professor):
+        self.assert_hidden(self.other_trainee, "POST", base + "/cancel", ids)
+        for user in (self.other_trainee, self.other_promoter_tutor):
             entries = base + "/register/entries"
             self.assert_hidden(user, "POST", entries, ids, entry_body("14:00", "15:00"))
             self.assert_hidden(user, "PUT", entries + "/{e}", entry_ids, entry_body())
             self.assert_hidden(user, "DELETE", entries + "/{e}", entry_ids)
         self.assert_hidden(
-            self.other_professor,
+            self.other_promoter_tutor,
             "POST",
             base + "/register/final-approval",
             ids,
             {"approvedMinutes": 0},
         )
         self.assert_hidden(
-            self.other_delegate, "POST", base + "/register/approvals", ids, approvals
+            self.other_host_tutor, "POST", base + "/register/approvals", ids, approvals
         )
         self.assert_hidden(
-            self.other_delegate,
+            self.other_host_tutor,
             "POST",
             base + "/register/entries/{e}/reject",
             entry_ids,
             rejection,
         )
-        self.assert_hidden(self.other_delegate, "POST", base + "/feedback", ids, {"text": "x"})
+        self.assert_hidden(self.other_host_tutor, "POST", base + "/feedback", ids, {"text": "x"})
         self.assertEqual(self.snapshot(), before)
 
     def test_an_entry_of_another_register_under_my_internship(self):
-        mine = self.internship("ACTIVE", self.other_student, self.other_professor)
-        for user in (self.other_student, self.other_professor):
+        mine = self.internship("ACTIVE", self.other_trainee, self.other_promoter_tutor)
+        for user in (self.other_trainee, self.other_promoter_tutor):
             path = f"/api/internships/{mine.id}/register/entries/{self.entry.id}"
             self.refused(user, "PUT", path, 404, "NOT_FOUND", entry_body())
             self.refused(user, "DELETE", path, 404, "NOT_FOUND")
         base = f"/api/internships/{mine.id}/register"
         self.refused(
-            self.delegate,
+            self.host_tutor,
             "POST",
             base + "/approvals",
             409,
@@ -196,7 +199,7 @@ class OwnershipTests(WorldTestCase):
             {"entries": [{"id": str(self.entry.id), "version": 1}]},
         )
         self.refused(
-            self.delegate,
+            self.host_tutor,
             "POST",
             f"{base}/entries/{self.entry.id}/reject",
             409,
@@ -206,26 +209,26 @@ class OwnershipTests(WorldTestCase):
         self.entry.refresh_from_db()
         self.assertEqual((self.entry.status, self.entry.version), ("PENDING", 1))
 
-    def test_offers_students_and_notifications_of_others(self):
+    def test_offers_trainees_and_notifications_of_others(self):
         offer = {"o": self.offer.id}
-        student = {"s": self.student.id}
-        notification = Notification.objects.create(user=self.student, type="HOURS_REACHED")
-        self.assert_hidden(self.other_delegate, "GET", "/api/offers/{o}", offer)
-        self.assert_hidden(self.other_delegate, "PUT", "/api/offers/{o}", offer, offer_body())
-        self.assert_hidden(self.other_delegate, "GET", "/api/offers/{o}/pending-requests", offer)
-        self.assert_hidden(self.other_professor, "GET", "/api/students/{s}", student)
+        trainee = {"s": self.trainee.id}
+        notification = Notification.objects.create(user=self.trainee, type="HOURS_REACHED")
+        self.assert_hidden(self.other_host_tutor, "GET", "/api/offers/{o}", offer)
+        self.assert_hidden(self.other_host_tutor, "PUT", "/api/offers/{o}", offer, offer_body())
+        self.assert_hidden(self.other_host_tutor, "GET", "/api/offers/{o}/pending-requests", offer)
+        self.assert_hidden(self.other_promoter_tutor, "GET", "/api/trainees/{s}", trainee)
         self.assert_hidden(
-            self.other_professor, "GET", "/api/students/{s}/recommendations", student
+            self.other_promoter_tutor, "GET", "/api/trainees/{s}/recommendations", trainee
         )
-        for user in (self.other_student, self.professor, self.delegate, self.admin):
+        for user in (self.other_trainee, self.promoter_tutor, self.host_tutor, self.admin):
             self.assert_hidden(user, "POST", "/api/notifications/{n}/read", {"n": notification.id})
         self.refused(
-            self.other_professor,
+            self.other_promoter_tutor,
             "POST",
             "/api/proposals",
             404,
             "NOT_FOUND",
-            {"studentId": str(self.student.id), "offerId": str(self.offer.id)},
+            {"traineeId": str(self.trainee.id), "offerId": str(self.offer.id)},
         )
         notification.refresh_from_db()
         self.assertIsNone(notification.read_at)
@@ -238,26 +241,27 @@ class OwnershipTests(WorldTestCase):
             return {item["id"] for item in items}
 
         mine = {str(self.active.id)}
-        for user in (self.student, self.professor, self.delegate, self.admin):
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor, self.admin):
             self.assertEqual(ids(user, "/api/internships"), mine, user.email)
-        for user in (self.other_student, self.other_professor, self.other_delegate):
+        for user in (self.other_trainee, self.other_promoter_tutor, self.other_host_tutor):
             self.assertEqual(ids(user, "/api/internships"), set(), user.email)
-        self.assertEqual(ids(self.professor, "/api/students"), {str(self.student.id)})
-        self.assertEqual(ids(self.other_delegate, "/api/offers"), set())
-        self.assertEqual(ids(self.delegate, "/api/offers"), {str(self.offer.id)})
+        self.assertEqual(ids(self.promoter_tutor, "/api/trainees"), {str(self.trainee.id)})
+        self.assertEqual(ids(self.other_host_tutor, "/api/offers"), set())
+        self.assertEqual(ids(self.host_tutor, "/api/offers"), {str(self.offer.id)})
 
     def test_admin_actions_on_unknown_ids(self):
         for method, path, body in (
             ("POST", "/api/users/{}/temporary-password", None),
             ("POST", "/api/users/{}/deactivate", {}),
             ("POST", "/api/users/{}/reactivate", None),
-            ("POST", "/api/users/{}/erase", {"confirmEmail": "a@studenti.unisa.it"}),
-            ("PUT", "/api/users/{}/student-number", {"studentNumber": "1"}),
-            ("PUT", "/api/companies/{}/agreement", {"status": "INACTIVE"}),
-            ("GET", "/api/companies/{}/pending-requests", None),
+            ("POST", "/api/users/{}/erase", {"confirmEmail": "a@studenti.ente.test"}),
+            ("PUT", "/api/users/{}/trainee-code", {"traineeCode": "1"}),
+            ("PUT", "/api/host-organizations/{}/agreement", {"status": "INACTIVE"}),
+            ("GET", "/api/host-organizations/{}/pending-requests", None),
+            ("GET", "/api/host-organizations/{}/tutors", None),
             (
-                "PUT",
-                "/api/companies/{}/delegate",
+                "POST",
+                "/api/host-organizations/{}/tutors",
                 {"email": "n@acme.test", "firstName": "a", "lastName": "b"},
             ),
             ("POST", "/api/internships/{}/interrupt", {"reason": "no"}),
@@ -269,13 +273,13 @@ class OwnershipTests(WorldTestCase):
                 with self.subTest(path=path, value=value):
                     self.refused(self.admin, method, path.format(value), 404, "NOT_FOUND", body)
 
-    def test_feedback_is_read_by_its_company_and_the_current_professor_only(self):
+    def test_feedback_is_read_by_its_host_organization_and_the_current_promoter_tutor_only(self):
         path = f"/api/internships/{self.active.id}/feedback"
-        made = self.ok(self.delegate, "POST", path, {"text": "Bravo"}, 201)
+        made = self.ok(self.host_tutor, "POST", path, {"text": "Bravo"}, 201)
         self.assertEqual(made["author"], {"firstName": "Dele", "lastName": "Acme"})
-        for user in (self.delegate, self.professor):
+        for user in (self.host_tutor, self.promoter_tutor):
             self.assertEqual([f["id"] for f in self.ok(user, "GET", path)], [made["id"]])
-        for user in (self.student, self.admin):
+        for user in (self.trainee, self.admin):
             self.refused(user, "GET", path, 403, "FORBIDDEN")
         for method in ("PUT", "DELETE", "PATCH"):
-            self.assertEqual(self.call(self.delegate, method, path).status_code, 405)
+            self.assertEqual(self.call(self.host_tutor, method, path).status_code, 405)

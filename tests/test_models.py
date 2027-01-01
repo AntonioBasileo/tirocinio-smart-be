@@ -1,20 +1,22 @@
 """Persistence rules: users and the database constraints (on SQLite, not MySQL)."""
 
-from datetime import date, time, timedelta
+from datetime import date, time
 
 from django.contrib.auth import authenticate
-from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.db import IntegrityError, connection, transaction
-from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.exceptions import InconsistentMigrationHistory
+from django.db.migrations.loader import MigrationLoader
+from django.db.migrations.recorder import MigrationRecorder
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
-from django.utils import timezone
 from pydantic import TypeAdapter
 
 from api.schemas.common import OptionalText
-from tests.support import PASSWORD, make_company, make_user
-from tirocinio.models import (
-    Company,
+from tests.support import PASSWORD, make_host_organization, make_user
+from tirocinio_smart.models import (
+    AppSettings,
+    HostOrganization,
     Internship,
     InternshipHoursSettings,
     LoginThrottle,
@@ -22,19 +24,19 @@ from tirocinio.models import (
     Offer,
     RegisterEntry,
     Role,
-    StudentProfile,
+    TraineeProfile,
     User,
 )
-from tirocinio.throttle import refund_attempt, register_attempt, reset_attempts
+from tirocinio_smart.throttle import refund_attempt, register_attempt, reset_attempts
 
 
 class UserTests(TestCase):
     def test_email_is_normalised_and_the_password_hashed(self):
-        user = make_user("  Mario.Rossi@Studenti.Unisa.IT ")
-        self.assertEqual(user.email, "mario.rossi@studenti.unisa.it")
+        user = make_user("  Mario.Rossi@Studenti.Ente.Test ")
+        self.assertEqual(user.email, "mario.rossi@studenti.ente.test")
         self.assertNotEqual(user.password, PASSWORD)
         self.assertTrue(user.check_password(PASSWORD))
-        signed_in = authenticate(username="MARIO.ROSSI@studenti.unisa.it", password=PASSWORD)
+        signed_in = authenticate(username="MARIO.ROSSI@studenti.ente.test", password=PASSWORD)
         self.assertEqual(signed_in, user)
 
     def test_email_is_required(self):
@@ -42,12 +44,12 @@ class UserTests(TestCase):
             make_user("")
 
     def test_new_users_are_active_with_a_password_of_their_own(self):
-        user = User.objects.create_user("a@example.test", PASSWORD, role=Role.PROFESSOR)
+        user = User.objects.create_user("a@example.test", PASSWORD, role=Role.PROMOTER_TUTOR)
         self.assertEqual((user.status, user.must_change_password), (User.Status.ACTIVE, False))
         self.assertEqual(authenticate(username=user.email, password=PASSWORD), user)
 
     def test_user_without_password_has_an_unusable_one(self):
-        user = User.objects.create_user("b@example.test", role=Role.PROFESSOR)
+        user = User.objects.create_user("b@example.test", role=Role.PROMOTER_TUTOR)
         self.assertFalse(user.has_usable_password())
 
     def test_email_is_stored_in_lowercase_by_any_save(self):
@@ -66,27 +68,27 @@ class UserTests(TestCase):
 
 class ConstraintTests(TestCase):
     def setUp(self):
-        self.student = make_user()
-        self.professor = make_user("prof@unisa.it", Role.PROFESSOR)
-        company = make_company(make_user("hr@acme.test", Role.COMPANY))
+        self.trainee = make_user()
+        self.promoter_tutor = make_user("prof@ente.test", Role.PROMOTER_TUTOR)
+        host_organization = make_host_organization()
         self.offer = Offer.objects.create(
-            company=company,
+            host_organization=host_organization,
+            host_tutor=host_organization.host_tutor,
             title="Stage",
             description="d",
-            degree_level="BACHELOR",
             required_hours=300,
         )
 
     def internship(self, **fields):
         return Internship.objects.create(
-            student=self.student,
-            professor=self.professor,
+            trainee=self.trainee,
+            promoter_tutor=self.promoter_tutor,
             offer=self.offer,
             required_hours=300,
             **fields,
         )
 
-    def test_only_one_open_internship_per_student(self):
+    def test_only_one_open_internship_per_trainee(self):
         first = self.internship()
         for status in Internship.OPEN_STATUSES:
             with (
@@ -101,8 +103,8 @@ class ConstraintTests(TestCase):
         self.assertEqual(
             set(Internship.Status.values),
             {
-                "PENDING_PROFESSOR",
-                "PENDING_COMPANY",
+                "PENDING_HOST",
+                "PENDING_PROMOTER",
                 "ACTIVE",
                 "REJECTED",
                 "CANCELLED",
@@ -111,15 +113,15 @@ class ConstraintTests(TestCase):
             },
         )
         self.assertEqual(
-            set(Internship.OPEN_STATUSES), {"PENDING_PROFESSOR", "PENDING_COMPANY", "ACTIVE"}
+            set(Internship.OPEN_STATUSES), {"PENDING_HOST", "PENDING_PROMOTER", "ACTIVE"}
         )
         first = self.internship()
-        self.assertEqual(first.status, "PENDING_PROFESSOR")
+        self.assertEqual(first.status, "PENDING_HOST")
         self.assertIsNone(first.rejected_by)
 
-    def test_moving_between_open_states_keeps_the_student_busy(self):
+    def test_moving_between_open_states_keeps_the_trainee_busy(self):
         first = self.internship()
-        for status in ("PENDING_COMPANY", "ACTIVE"):
+        for status in ("PENDING_PROMOTER", "ACTIVE"):
             first.status = status
             first.save(update_fields=["status"])
             with (
@@ -129,8 +131,8 @@ class ConstraintTests(TestCase):
             ):
                 self.internship()
 
-    def test_rejection_records_who_and_frees_the_student(self):
-        for rejected_by in ("PROFESSOR", "COMPANY"):
+    def test_rejection_records_who_and_frees_the_trainee(self):
+        for rejected_by in ("PROMOTER", "HOST"):
             internship = self.internship()
             internship.status = "REJECTED"
             internship.rejected_by = rejected_by
@@ -146,12 +148,12 @@ class ConstraintTests(TestCase):
         self.internship()
         self.assertEqual(Internship.objects.count(), 6)
 
-    def test_closing_with_update_fields_frees_the_student(self):
+    def test_closing_with_update_fields_frees_the_trainee(self):
         first = self.internship(status="ACTIVE")
         first.status = Internship.Status.COMPLETED
         first.save(update_fields=["status"])
         first.refresh_from_db()
-        self.assertIsNone(first.open_student_id)
+        self.assertIsNone(first.open_trainee_id)
         self.internship()
 
     def test_reopening_with_update_fields_is_refused_while_another_is_open(self):
@@ -163,7 +165,7 @@ class ConstraintTests(TestCase):
 
     def test_one_notification_per_internship_and_type(self):
         fields = {
-            "user": self.student,
+            "user": self.trainee,
             "internship": self.internship(),
             "type": "HOURS_REACHED",
         }
@@ -186,12 +188,12 @@ class ConstraintTests(TestCase):
                     end_time=end,
                     minutes=60,
                     activity="a",
-                    created_by=self.student,
+                    created_by=self.trainee,
                 )
 
     def test_hours_settings_are_a_single_row(self):
         row = InternshipHoursSettings.objects.create()
-        self.assertEqual((row.bachelor, row.master), (300, 450))
+        self.assertEqual(row.hours, 300)
         with self.assertRaises(IntegrityError), transaction.atomic():
             InternshipHoursSettings.objects.create(id=2)
 
@@ -223,11 +225,11 @@ class DocumentedLengthTests(SimpleTestCase):
             (User, "email", 254),
             (User, "first_name", 100),
             (User, "last_name", 100),
-            (StudentProfile, "student_number", 20),
-            (Company, "vat_number", 20),
-            (Company, "name", 200),
-            (Company, "city", 100),
-            (Company, "website", 200),
+            (TraineeProfile, "trainee_code", 20),
+            (HostOrganization, "vat_number", 20),
+            (HostOrganization, "name", 200),
+            (HostOrganization, "city", 100),
+            (HostOrganization, "website", 200),
             (Offer, "title", 200),
             (Offer, "location", 200),
             (RegisterEntry, "activity", 1000),
@@ -235,8 +237,8 @@ class DocumentedLengthTests(SimpleTestCase):
             with self.subTest(model=model.__name__, field=field):
                 self.assertEqual(model._meta.get_field(field).max_length, length)
 
-    def test_company_website_is_http_or_https_only(self):
-        field = Company._meta.get_field("website")
+    def test_host_organization_website_is_http_or_https_only(self):
+        field = HostOrganization._meta.get_field("website")
         field.clean("https://example.test", None)
         for url in ("ftp://example.test", "javascript:alert(1)"):
             with self.subTest(url=url), self.assertRaises(ValidationError):
@@ -250,16 +252,16 @@ class RegisterAndHoursModelTests(TestCase):
         self.assertFalse(field.editable)
 
     def test_hours_must_be_positive(self):
-        company = make_company(make_user("hr@acme.test", Role.COMPANY))
+        host_organization = make_host_organization()
         with self.assertRaises(IntegrityError), transaction.atomic():
             Offer.objects.create(
-                company=company,
+                host_organization=host_organization,
+                host_tutor=host_organization.host_tutor,
                 title="t",
                 description="d",
-                degree_level="BACHELOR",
                 required_hours=0,
             )
-        for field in ("bachelor", "master"):
+        for field in ("hours",):
             with (
                 self.subTest(field=field),
                 self.assertRaises(IntegrityError),
@@ -271,7 +273,15 @@ class RegisterAndHoursModelTests(TestCase):
 class ChoiceLengthTests(SimpleTestCase):
     def test_every_value_fits_its_column(self):
         """SQLite ignores the length of a column, MySQL in strict mode does not."""
-        models = (User, Company, StudentProfile, Offer, Internship, RegisterEntry, Notification)
+        models = (
+            User,
+            HostOrganization,
+            TraineeProfile,
+            Offer,
+            Internship,
+            RegisterEntry,
+            Notification,
+        )
         for model in models:
             for field in model._meta.concrete_fields:
                 for value, _label in field.choices or ():
@@ -279,157 +289,89 @@ class ChoiceLengthTests(SimpleTestCase):
                         self.assertLessEqual(len(value), field.max_length)
 
 
-class MigrationTests(TransactionTestCase):
-    AUDIT = "tirocinio_auditlogentry"
-    REMOVED = {"tirocinio_onetimetoken", "tirocinio_pendingregistration"}
-    # The one these tests were written for: see test_the_latest_migration.
-    REVIEWED = ("tirocinio", "0008_remove_user_groups_and_permissions")
+class OrganizationOfHostTutorsTests(TestCase):
+    """A user has a host organization if, and only if, they are a host tutor."""
 
     def setUp(self):
-        # Read from the files: the database is always brought back to the current schema, so that
-        # a new migration cannot make the tests that follow fail.
-        self.latest = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
-        self.addCleanup(self.migrate, self.latest)
+        self.organization = HostOrganization.objects.create(name="Acme", vat_number="IT1")
 
-    def tables(self):
-        return set(connection.introspection.table_names())
+    def test_a_host_tutor_without_an_organization_is_refused(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            make_user("t@acme.test", Role.HOST_TUTOR)
+        tutor = make_user("t@acme.test", Role.HOST_TUTOR, host_organization=self.organization)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            User.objects.filter(pk=tutor.pk).update(host_organization=None)
 
-    def migrate(self, target):
-        MigrationExecutor(connection).migrate(target)
+    def test_the_other_roles_with_an_organization_are_refused(self):
+        for role in (Role.ADMIN, Role.TRAINEE, Role.PROMOTER_TUTOR):
+            with self.subTest(role=role):
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    make_user("u@example.test", role, host_organization=self.organization)
+                user = make_user(f"{role.lower()}@example.test", role)
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    User.objects.filter(pk=user.pk).update(host_organization=self.organization)
 
-    def back_to(self, name):
-        """The historical models of that moment: the current ones have newer columns."""
-        target = [("tirocinio", name)]
-        self.migrate(target)
-        return MigrationExecutor(connection).loader.project_state(target).apps
-
-    def make(self, apps, email, role="PROFESSOR", status="ACTIVE", password=PASSWORD):
-        return apps.get_model("tirocinio", "User").objects.create(
-            email=email,
-            first_name="A",
-            last_name="B",
-            role=role,
-            status=status,
-            password=make_password(password),
+    def test_a_superuser_has_none(self):
+        admin = User.objects.create_superuser(
+            "root@example.test", PASSWORD, first_name="A", last_name="B"
         )
+        self.assertEqual((admin.role, admin.host_organization), (Role.ADMIN, None))
 
-    def test_the_latest_migration(self):
-        self.assertEqual(
-            self.latest,
-            [self.REVIEWED],
-            "A migration was added: cover what it does to existing data, then update REVIEWED.",
-        )
 
-    def test_the_audit_log_is_dropped_and_the_other_data_stays(self):
-        apps = self.back_to("0002_auditlogentry")
-        self.assertIn(self.AUDIT, self.tables())
-        user = self.make(apps, "a@unisa.it")
-        entry = apps.get_model("tirocinio", "AuditLogEntry")
-        entry.objects.create(
-            action="USER_INVITED",
-            actor_id=user.pk,
-            actor_email=user.email,
-            target_email="someone@unisa.it",
-        )
+class AppSettingsModelTests(TestCase):
+    def assert_refused(self, **fields):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            AppSettings.objects.create(**{"pk": 1} | fields)
 
-        self.migrate(self.latest)
-
-        self.assertNotIn(self.AUDIT, self.tables())
-        self.assertEqual(User.objects.get(pk=user.pk).email, user.email)
-
-    def test_from_invitations_to_temporary_passwords(self):
-        apps = self.back_to("0003_delete_auditlogentry")
-        self.assertLessEqual(self.REMOVED, self.tables())
-        admin = self.make(apps, "admin@unisa.it", "ADMIN")
-        active = self.make(apps, "active@unisa.it")
-        disabled = self.make(apps, "off@unisa.it", status="DISABLED")
-        invited = self.make(apps, "inv@unisa.it", status="INVITED", password=None)
-        delegate = self.make(apps, "hr@acme.test", "COMPANY", "INVITED", None)
-        company = apps.get_model("tirocinio", "Company").objects.create(
-            name="Acme", vat_number="IT1", delegate=delegate
-        )
-        tomorrow = timezone.now() + timedelta(days=1)
-        apps.get_model("tirocinio", "LoginThrottle").objects.create(
-            key="counter", attempts=3, expires_at=tomorrow
-        )
-        apps.get_model("tirocinio", "OneTimeToken").objects.create(
-            user=invited,
-            purpose="INVITATION",
-            token_hash="a",  # noqa: S106  (not a secret)
-            expires_at=tomorrow,
-        )
-        apps.get_model("tirocinio", "PendingRegistration").objects.create(
-            email="new@studenti.unisa.it",
-            token_hash="b",  # noqa: S106  (not a secret)
-            expires_at=tomorrow,
-        )
-
-        self.migrate(self.latest)
-
-        self.assertEqual(self.REMOVED & self.tables(), set())
-        counter = LoginThrottle.objects.get(pk="counter")
-        self.assertEqual((counter.attempts, counter.account), (3, ""))
-        users = {user.pk: user for user in User.objects.all()}
-        self.assertEqual(len(users), 5)
-        for user in (invited, delegate):
-            found = users[user.pk]
-            self.assertEqual((found.status, found.must_change_password), ("ACTIVE", True))
-            self.assertLessEqual(found.temporary_password_expires_at, timezone.now())
-            self.assertFalse(found.has_usable_password())
-        for user, status in ((admin, "ACTIVE"), (active, "ACTIVE"), (disabled, "DISABLED")):
-            found = users[user.pk]
-            self.assertEqual((found.status, found.must_change_password), (status, False))
-            self.assertTrue(found.check_password(PASSWORD))
-        self.assertEqual(Company.objects.get(pk=company.pk).delegate_id, delegate.pk)
-        self.assertEqual(authenticate(username=admin.email, password=PASSWORD), users[admin.pk])
-
-    def test_notifications_are_kept_when_those_among_administrators_arrive(self):
-        apps = self.back_to("0006_remove_invitations_and_registrations")
-        admin = self.make(apps, "admin@unisa.it", "ADMIN")
-        professor = self.make(apps, "prof@unisa.it")
-        old = apps.get_model("tirocinio", "Notification").objects
-        read_at = timezone.now()
-        first = old.create(user=admin, type="PROFESSOR_DEACTIVATED", professor=professor)
-        second = old.create(user=professor, type="ACCOUNT_DEACTIVATED", read_at=read_at)
-
-        self.migrate(self.latest)
-
-        found = {row.pk: row for row in Notification.objects.all()}
-        self.assertEqual(set(found), {first.pk, second.pk})
-        for row in found.values():
-            self.assertEqual((row.administrator_id, row.actor_id), (None, None))
-        self.assertEqual(found[first.pk].professor_id, professor.pk)
-        self.assertEqual(
-            (found[second.pk].type, found[second.pk].read_at), ("ACCOUNT_DEACTIVATED", read_at)
-        )
-
-    def test_users_keep_everything_without_the_links_to_groups_and_permissions(self):
-        links = {"tirocinio_user_groups", "tirocinio_user_user_permissions"}
-        for index, name in enumerate(
-            (
-                "0002_auditlogentry",
-                "0003_delete_auditlogentry",
-                "0007_notifications_among_administrators",
-            )
+    def test_a_single_row_within_the_limits(self):
+        self.assert_refused(pk=2)
+        for fields in (
+            {"register_max_hours_per_day": 0},
+            {"register_max_hours_per_day": 25},
+            {"register_entry_deadline_days": 366},
         ):
-            with self.subTest(since=name):
-                apps = self.back_to(name)
-                self.assertLessEqual(links, self.tables())
-                admin = self.make(apps, f"admin{index}@unisa.it", "ADMIN")
-                apps.get_model("tirocinio", "User").objects.filter(pk=admin.pk).update(
-                    is_superuser=True
-                )
-                professor = self.make(apps, f"prof{index}@unisa.it")
-                disabled = self.make(apps, f"off{index}@unisa.it", status="DISABLED")
-                made = (admin, professor, disabled)
-                before = [(u.pk, u.role, u.status, u.password) for u in made]
+            with self.subTest(fields=fields):
+                self.assert_refused(**fields)
+        AppSettings.objects.create(
+            pk=1, register_max_hours_per_day=24, register_entry_deadline_days=365
+        )
 
-                self.migrate(self.latest)
 
-                self.assertEqual(links & self.tables(), set())
-                found = [User.objects.get(pk=u.pk) for u in made]
-                self.assertEqual([(u.pk, u.role, u.status, u.password) for u in found], before)
-                self.assertEqual([u.is_superuser for u in found], [True, False, False])
-                for user in found[:2]:
-                    signed_in = authenticate(username=user.email, password=PASSWORD)
-                    self.assertEqual(signed_in, user)
+class TraineeCodeModelTests(TestCase):
+    def test_unique_but_any_number_without(self):
+        for number in range(2):
+            TraineeProfile.objects.create(user=make_user(f"n{number}@example.test"))
+        TraineeProfile.objects.create(user=make_user("a@example.test"), trainee_code="A1")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            TraineeProfile.objects.create(user=make_user("b@example.test"), trainee_code="A1")
+
+
+class MigrationTests(TransactionTestCase):
+    """One initial migration: there is no data of the published version to convert (N9)."""
+
+    def test_one_initial_migration_in_step_with_the_models(self):
+        graph = MigrationLoader(connection).graph
+        self.assertEqual(graph.leaf_nodes("tirocinio_smart"), [("tirocinio_smart", "0001_initial")])
+        self.assertEqual(
+            [k for k in graph.nodes if k[0] == "tirocinio_smart"],
+            graph.leaf_nodes("tirocinio_smart"),
+        )
+        # Raises SystemExit if a change of the models has no migration.
+        call_command("makemigrations", "tirocinio_smart", check=True, dry_run=True, verbosity=0)
+
+    def test_a_database_of_the_published_version_is_refused(self):
+        """There the libraries are migrated against the users of the old application, and the new
+        initial migration is not applied: `migrate` stops before touching anything."""
+        recorder = MigrationRecorder(connection)
+        recorder.record_unapplied("tirocinio_smart", "0001_initial")
+        self.addCleanup(recorder.record_applied, "tirocinio_smart", "0001_initial")
+        recorder.record_applied("tirocinio", "0001_initial")
+        self.addCleanup(recorder.record_unapplied, "tirocinio", "0001_initial")
+        before = set(connection.introspection.table_names())
+
+        with self.assertRaisesRegex(
+            InconsistentMigrationHistory, "before its dependency tirocinio_smart.0001_initial"
+        ):
+            call_command("migrate", verbosity=0)
+
+        self.assertEqual(set(connection.introspection.table_names()), before)

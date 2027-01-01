@@ -41,7 +41,7 @@ class DisagreementTests(WorldTestCase):
         forget_checks()
         self.addCleanup(forget_checks)
         # Before the simulation: obtaining a token goes through the routes.
-        self.student_headers = self.bearer(self.student)
+        self.trainee_headers = self.bearer(self.trainee)
         self.admin_headers = self.bearer(self.admin)
 
     def assert_not_run(self, method, path, found, headers, status):
@@ -56,13 +56,13 @@ class DisagreementTests(WorldTestCase):
 
     def test_the_spy_sees_the_endpoints_that_run(self):
         with mock.patch("fastapi.routing.run_endpoint_function", return_value=[]) as run:
-            Browser().request("GET", "/api/professors", headers=self.admin_headers)
+            Browser().request("GET", "/api/promoter-tutors", headers=self.admin_headers)
             Browser().get("/health/live")
         self.assertEqual(run.call_count, 2)
 
     def test_every_route_of_the_application_has_the_second_check(self):
         routes = list(iter_route_contexts(application.routes))
-        self.assertEqual(len(routes), 58)
+        self.assertEqual(len(routes), 62)
         for route in routes:
             with self.subTest(path=route.path):
                 self.assertIsInstance(route.original_route, SecuredRoute)
@@ -84,16 +84,16 @@ class DisagreementTests(WorldTestCase):
                     run.assert_not_called()
 
     def test_another_protected_route_is_found(self):
-        # One the student may call, in place of one of the administrators and of another of theirs.
+        # One the trainee may call, in place of one of the administrators and of another of theirs.
         found = context_of("/api/me")
         for path in ("/api/users", "/api/notifications"):
             with self.subTest(path=path):
-                self.assert_not_run("GET", path, found, self.student_headers, 403)
+                self.assert_not_run("GET", path, found, self.trainee_headers, 403)
                 self.assert_not_run("GET", path, found, {}, 401)
 
     def test_a_public_route_is_found_in_place_of_a_protected_one(self):
         for found in (context_of("/health/live"), context_of("/api/oauth/authorize")):
-            for headers in ({}, self.student_headers, self.admin_headers):
+            for headers in ({}, self.trainee_headers, self.admin_headers):
                 with self.subTest(found=found.path, signed=bool(headers)):
                     # The middleware lets anyone through to a public route: the route refuses.
                     self.assert_not_run("GET", "/api/users", found, headers, 403)
@@ -105,7 +105,7 @@ class DisagreementTests(WorldTestCase):
 
     def test_a_writing_request_does_not_run(self):
         found = context_of("/api/notifications/read-all", "POST")
-        self.assert_not_run("POST", "/api/users", found, self.student_headers, 403)
+        self.assert_not_run("POST", "/api/users", found, self.trainee_headers, 403)
 
     def test_the_client_cannot_say_which_route_was_checked(self):
         values = ("/api/users", str(id(context_of("/api/users").original_route)))
@@ -142,15 +142,15 @@ class DisagreementTests(WorldTestCase):
         self.assertEqual(shared, before)
 
     def test_normal_requests_are_answered_as_before(self):
-        student, admin = self.student_headers, self.admin_headers
+        trainee, admin = self.trainee_headers, self.admin_headers
         for method, path, headers, status in (
-            ("GET", "/api/me", student, 200),
+            ("GET", "/api/me", trainee, 200),
             ("GET", "/api/users", admin, 200),
-            ("GET", "/api/users", student, 403),
-            ("GET", "/api/offers/not-an-id", student, 404),
-            ("GET", "/api/nothing", student, 404),
+            ("GET", "/api/users", trainee, 403),
+            ("GET", "/api/offers/not-an-id", trainee, 404),
+            ("GET", "/api/nothing", trainee, 404),
             ("GET", "/api/nothing", {}, 401),
-            ("DELETE", "/api/me", student, 405),
+            ("DELETE", "/api/me", trainee, 405),
             ("HEAD", "/api/users", admin, 405),
             ("POST", "/health/live", admin, 405),
             ("GET", "/api/users/", admin, 307),

@@ -22,9 +22,9 @@ from tests.support import (
     make_user,
     pkce_pair,
 )
-from tirocinio import oauth
-from tirocinio.models import CodeLogin, LoginSession, Role, User
-from tirocinio.services.common.accounts import sign_out_everywhere
+from tirocinio_smart import oauth
+from tirocinio_smart.models import CodeLogin, LoginSession, Role, User
+from tirocinio_smart.services.common.accounts import sign_out_everywhere
 
 ISSUER = "https://app.example.test"
 TOKEN = "/api/oauth/token"  # noqa: S105
@@ -410,7 +410,7 @@ class Devices(OAuthTestCase):
         self.phone_tokens = self.tokens_for(self.user, self.phone)
         self.pending_code = self.code_from_session(self.phone)
 
-        self.other = make_user("other@unisa.it", Role.PROFESSOR)
+        self.other = make_user("other@ente.test", Role.PROMOTER_TUTOR)
         self.other_browser = Browser(address="192.0.2.2")
         self.other_tokens = self.tokens_for(self.other, self.other_browser)
 
@@ -585,7 +585,7 @@ class RaceTests(OAuthTestCase):
 class ErrorLogTests(OAuthTestCase):
     """A fault while answering may carry a code, a token or an address: only its type is logged."""
 
-    SECRET = "s3cr3t-code mario@unisa.it"  # noqa: S105  (not a secret)
+    SECRET = "s3cr3t-code mario@ente.test"  # noqa: S105  (not a secret)
 
     def failing(self):
         core = mock.Mock()
@@ -610,7 +610,7 @@ class ErrorLogTests(OAuthTestCase):
                     response = request()
                 self.assertLess(response.status_code, 500, response.content)
                 self.assertNotIn("s3cr3t", str(response.content))
-                (record,) = [r for r in logs.records if r.name == "tirocinio.oauth"]
+                (record,) = [r for r in logs.records if r.name == "tirocinio_smart.oauth"]
                 self.assertEqual(record.getMessage(), "OAuth2 request refused: ValueError")
                 self.assertIsNone(record.exc_info)
                 output = "\n".join(logs.output)

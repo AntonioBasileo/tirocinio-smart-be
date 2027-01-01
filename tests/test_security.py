@@ -20,9 +20,9 @@ from tests.support import later, make_user
 from tests.test_api import EXPECTED_PUBLIC
 from tests.test_health import forget_checks
 from tests.world import WorldTestCase
-from tirocinio.models import Role, User
+from tirocinio_smart.models import Role, User
 
-ADMIN, STUDENT = Role.ADMIN, Role.STUDENT
+ADMIN, TRAINEE = Role.ADMIN, Role.TRAINEE
 
 
 def endpoint():
@@ -104,7 +104,7 @@ class AddedAfterTheStartTests(WorldTestCase):
         for path in ("/late-router", "/late-app", "/late-above"):
             with self.subTest(path=path, caller=None):
                 self.assert_problem(Browser(app=app).get(path), 401, "UNAUTHENTICATED")
-            for user in (self.student, self.professor, self.delegate, self.admin):
+            for user in (self.trainee, self.promoter_tutor, self.host_tutor, self.admin):
                 with self.subTest(path=path, caller=user.role):
                     response = Browser(app=app).get(path, self.bearer(user))
                     self.assert_problem(response, 403, "FORBIDDEN")
@@ -137,14 +137,14 @@ class PublicTests(WorldTestCase):
         self.assert_as_anonymous(secrets.token_urlsafe(32))
 
     def test_an_expired_token(self):
-        token = self.token_of(self.student)
+        token = self.token_of(self.trainee)
         with later(days=2):
             self.assertEqual(self.get_me(token).status_code, 401)
             self.assert_as_anonymous(token)
 
     def test_the_token_of_a_disabled_user(self):
-        token = self.token_of(self.student)
-        User.objects.filter(pk=self.student.pk).update(status=User.Status.DISABLED)
+        token = self.token_of(self.trainee)
+        User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
         self.assertEqual(self.get_me(token).status_code, 401)
         self.assert_as_anonymous(token)
 
@@ -161,13 +161,13 @@ class PublicTests(WorldTestCase):
 
 class ReadAtEveryRequestTests(WorldTestCase):
     def test_a_role_or_status_changed_in_the_database(self):
-        headers = self.bearer(self.professor)
-        user = User.objects.filter(pk=self.professor.pk)
+        headers = self.bearer(self.promoter_tutor)
+        user = User.objects.filter(pk=self.promoter_tutor.pk)
 
         def statuses():
             return [
                 Browser().get(path, headers).status_code
-                for path in ("/api/students", "/api/users", "/api/me")
+                for path in ("/api/trainees", "/api/users", "/api/me")
             ]
 
         self.assertEqual(statuses(), [200, 403, 200])
@@ -194,7 +194,7 @@ class BeforeTheBodyTests(WorldTestCase):
         return response, bool(asked)
 
     def test_who_may_not_call_is_refused_without_reading_it(self):
-        refused = [self.bearer(u) for u in (self.student, self.professor, self.delegate)]
+        refused = [self.bearer(u) for u in (self.trainee, self.promoter_tutor, self.host_tutor)]
         allowed = self.bearer(self.admin)
         users = User.objects.count()
         for headers in refused:
@@ -223,9 +223,9 @@ class OverlappingRoutesTests(WorldTestCase):
         return app
 
     def outcomes(self, app, path, method="GET"):
-        """For nobody, a student and an administrator: the route that ran, or the status."""
+        """For nobody, a trainee and an administrator: the route that ran, or the status."""
         found = []
-        for user in (None, self.student, self.admin):
+        for user in (None, self.trainee, self.admin):
             headers = self.bearer(user) if user else {}
             response = Browser(app=app).request(method, path, headers=headers)
             ok = response.status_code == 200
@@ -234,7 +234,7 @@ class OverlappingRoutesTests(WorldTestCase):
 
     def test_the_first_route_that_matches_decides(self):
         parameter = ("GET", "/{item}", roles_allowed(ADMIN), "parameter")
-        literal = ("GET", "/special", roles_allowed(STUDENT), "literal")
+        literal = ("GET", "/special", roles_allowed(TRAINEE), "literal")
         app = self.app(parameter, literal)
         self.assertEqual(self.outcomes(app, "/t/special"), [401, 403, "parameter"])
         app = self.app(literal, parameter)
@@ -266,21 +266,21 @@ class PathVariantTests(WorldTestCase):
 
     def test_trailing_and_double_slash(self):
         # The redirect carries no data, and the address it names is checked again.
-        for path, student in (
+        for path, trainee in (
             ("/api/users/", 307),
             ("http://localhost//api/users", 404),
             ("/api//users", 404),
         ):
             with self.subTest(path=path):
                 self.assertEqual(self.status(path), 401)
-                self.assertEqual(self.status(path, self.student), student)
-        response = Browser().get("/api/users/", self.bearer(self.student))
+                self.assertEqual(self.status(path, self.trainee), trainee)
+        response = Browser().get("/api/users/", self.bearer(self.trainee))
         self.assertEqual(response.content, b"")
 
     def test_an_encoded_slash_reaches_the_check_of_the_route_it_reaches(self):
         # The server decodes the path before both the check and the router.
         path = unquote(f"/api/offers/{uuid4()}%2Fpending-requests")
-        self.assertEqual(self.status(path, self.student), 403)
+        self.assertEqual(self.status(path, self.trainee), 403)
         self.assertEqual(self.status(path), 401)
 
     def test_head_and_options_run_no_endpoint(self):
@@ -298,8 +298,8 @@ class PathVariantTests(WorldTestCase):
             await application(prefixed, receive, send)
 
         self.assertEqual(self.status("/api/me", app=app), 401)
-        self.assertEqual(self.status("/api/me", self.student, app=app), 200)
-        self.assertEqual(self.status("/api/users", self.student, app=app), 403)
+        self.assertEqual(self.status("/api/me", self.trainee, app=app), 200)
+        self.assertEqual(self.status("/api/users", self.trainee, app=app), 403)
         self.assertEqual(self.status("/api/users", self.admin, app=app), 200)
         self.assertEqual(self.status("/health/live", app=app), 204)
         no_origin = Browser(app=app).request("POST", "/api/auth/login", headers={"origin": None})

@@ -6,12 +6,10 @@ from unittest import mock
 
 from django.core.management import call_command
 from django.db import connection
-from django.db.migrations.executor import MigrationExecutor
 
-from api.auth import COOKIE
 from tests.browser import Browser
-from tests.support import PASSWORD, OAuthTestCase, make_user
-from tirocinio.models import Role, User
+from tests.support import PASSWORD, OAuthTestCase
+from tirocinio_smart.models import Role, User
 
 # A table more, of the application or of a library, must be a choice: add it here only then.
 TABLES = {
@@ -27,23 +25,23 @@ TABLES = {
     "oauth2_provider_grant",
     "oauth2_provider_idtoken",
     "oauth2_provider_refreshtoken",
-    "tirocinio_accessepoch",
-    "tirocinio_codelogin",
-    "tirocinio_company",
-    "tirocinio_feedback",
-    "tirocinio_internship",
-    "tirocinio_internshiphourssettings",
-    "tirocinio_loginsession",
-    "tirocinio_loginthrottle",
-    "tirocinio_notification",
-    "tirocinio_offer",
-    "tirocinio_proposal",
-    "tirocinio_refreshfamily",
-    "tirocinio_registerentry",
-    "tirocinio_studentprofile",
-    "tirocinio_user",
+    "tirocinio_smart_accessepoch",
+    "tirocinio_smart_codelogin",
+    "tirocinio_smart_appsettings",
+    "tirocinio_smart_hostorganization",
+    "tirocinio_smart_feedback",
+    "tirocinio_smart_internship",
+    "tirocinio_smart_internshiphourssettings",
+    "tirocinio_smart_loginsession",
+    "tirocinio_smart_loginthrottle",
+    "tirocinio_smart_notification",
+    "tirocinio_smart_offer",
+    "tirocinio_smart_proposal",
+    "tirocinio_smart_refreshfamily",
+    "tirocinio_smart_registerentry",
+    "tirocinio_smart_traineeprofile",
+    "tirocinio_smart_user",
 }
-LINKS = {"tirocinio_user_groups", "tirocinio_user_user_permissions"}
 
 
 class TableTests(OAuthTestCase):
@@ -66,7 +64,7 @@ class AccessTests(OAuthTestCase):
             call_command(
                 "createsuperuser",
                 interactive=False,
-                email="root@unisa.it",
+                email="root@ente.test",
                 first_name="A",
                 last_name="B",
                 stdout=StringIO(),
@@ -82,23 +80,3 @@ class AccessTests(OAuthTestCase):
             call_command("changepassword", user.email, stdout=StringIO())
         self.assert_whole_flow(user.email, new)
         self.assertTrue(User.objects.get().is_superuser)
-
-    def test_who_was_signed_in_before_the_migration_still_is(self):
-        latest = MigrationExecutor(connection).loader.graph.leaf_nodes("tirocinio")
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
-        before = [("tirocinio", "0007_notifications_among_administrators")]
-        user = make_user("admin@unisa.it", Role.ADMIN, is_superuser=True)
-        browser = Browser()
-        tokens = self.tokens_for(user, browser)
-        MigrationExecutor(connection).migrate(before)
-        self.assertLessEqual(LINKS, set(connection.introspection.table_names()))
-
-        MigrationExecutor(connection).migrate(latest)
-
-        self.assertEqual(LINKS & set(connection.introspection.table_names()), set())
-        self.assertIn(COOKIE, browser.cookies)
-        self.code_from_session(browser)
-        self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
-        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 200)
-        self.assertTrue(User.objects.get().is_superuser)
-        self.assert_whole_flow(user.email, PASSWORD)

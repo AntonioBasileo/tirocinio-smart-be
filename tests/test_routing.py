@@ -3,14 +3,14 @@
 from django.core.exceptions import ImproperlyConfigured
 
 from api.main import create_app
-from api.routes import ROUTERS, admin, common, company, professor, student
+from api.routes import ROUTERS, admin, common, host_tutor, promoter_tutor, trainee
 from api.security import roles_allowed
 from tests.browser import Browser
 from tests.test_access import MATRIX, A, C, P, S
 from tests.test_api import EXPECTED_PUBLIC
 from tests.world import WorldTestCase
 
-BY_ROLE = {A: admin, S: student, P: professor, C: company}
+BY_ROLE = {A: admin, S: trainee, P: promoter_tutor, C: host_tutor}
 
 
 def declared():
@@ -46,7 +46,7 @@ class NewEndpointTests(WorldTestCase):
                 del module.router.routes[before:]
 
     def test_a_new_endpoint_of_a_role_router_is_protected_and_checks_the_role(self):
-        users = {S: self.student, P: self.professor, C: self.delegate, A: self.admin}
+        users = {S: self.trainee, P: self.promoter_tutor, C: self.host_tutor, A: self.admin}
         for role, module in BY_ROLE.items():
             path = f"/new-of-{role.lower()}"
             before = len(module.router.routes)

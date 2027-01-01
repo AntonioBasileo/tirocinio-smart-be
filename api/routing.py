@@ -9,8 +9,8 @@ from fastapi.security import OAuth2AuthorizationCodeBearer
 from api.auth import AUTHORIZE_PATH, TOKEN_PATH, with_connection
 from api.errors import ApiError
 from api.security import SecuredRoute
-from tirocinio.rules import RuleViolation
-from tirocinio.services.common import lookups as lookups_services
+from tirocinio_smart.rules import RuleViolation
+from tirocinio_smart.services.common import lookups as lookups_services
 
 # Shared by the files whose endpoints are under the register of an internship.
 REGISTER = "/internships/{internship_id}/register"

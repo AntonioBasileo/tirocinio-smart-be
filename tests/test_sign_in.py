@@ -10,10 +10,17 @@ from django.utils import timezone
 from api import routes
 from api.auth import COOKIE
 from tests.browser import Browser
-from tests.support import FORM, PASSWORD, OAuthTestCase, frozen_at, make_company, make_user
-from tirocinio.models import LoginThrottle, Role, User
+from tests.support import (
+    FORM,
+    PASSWORD,
+    OAuthTestCase,
+    frozen_at,
+    make_host_organization,
+    make_user,
+)
+from tirocinio_smart.models import LoginThrottle, User
 
-EMAIL = "mario.rossi@studenti.unisa.it"
+EMAIL = "mario.rossi@studenti.ente.test"
 LOGIN = "/api/auth/login"
 CREDENTIALS = {"email": EMAIL, "password": PASSWORD}
 
@@ -54,8 +61,8 @@ class SignInTests(OAuthTestCase):
                 "email": EMAIL,
                 "firstName": "Mario",
                 "lastName": "Rossi",
-                "role": "STUDENT",
-                "companyId": None,
+                "role": "TRAINEE",
+                "hostOrganizationId": None,
             },
         )
         self.assertEqual(COOKIE, "__Host-tirocinio_login")
@@ -68,18 +75,20 @@ class SignInTests(OAuthTestCase):
         self.assertEqual(int(cookie["max-age"]), 8 * 60 * 60)
         self.assertIsNotNone(User.objects.get().last_login)
 
-    def test_company_user_gets_the_company_id(self):
-        user = make_user("hr@acme.test", Role.COMPANY)
-        company = make_company(user)
-        self.assertEqual(self.sign_in(user.email).json()["companyId"], str(company.id))
+    def test_host_organization_user_gets_the_host_organization_id(self):
+        host_organization = make_host_organization()
+        user = host_organization.host_tutor
+        self.assertEqual(
+            self.sign_in(user.email).json()["hostOrganizationId"], str(host_organization.id)
+        )
 
     def test_wrong_credentials_and_inactive_users_get_the_same_answer(self):
-        make_user("off@unisa.it", status=User.Status.DISABLED)
+        make_user("off@ente.test", status=User.Status.DISABLED)
         answers = set()
         for email, password in (
             (EMAIL, "wrong"),
-            ("off@unisa.it", PASSWORD),
-            ("nobody@unisa.it", PASSWORD),
+            ("off@ente.test", PASSWORD),
+            ("nobody@ente.test", PASSWORD),
             ("not an email", PASSWORD),
         ):
             with self.subTest(email=email):
@@ -204,11 +213,11 @@ class ThrottleTests(OAuthTestCase):
                 self.assert_locked(variant)
 
     def test_unknown_accounts_are_limited_like_real_ones(self):
-        self.fail("nobody@unisa.it", times=5)
-        self.fail("  NOBODY@unisa.it", status=429)
+        self.fail("nobody@ente.test", times=5)
+        self.fail("  NOBODY@ente.test", status=429)
 
     def test_other_accounts_and_addresses_are_not_locked(self):
-        other = make_user("other@unisa.it")
+        other = make_user("other@ente.test")
         self.fail(times=5)
         self.assert_open("127.0.0.1", other.email)
         self.assert_open("192.0.2.10")
@@ -221,30 +230,30 @@ class ThrottleTests(OAuthTestCase):
 
     def test_address_limit_over_all_accounts(self):
         for n in range(50):
-            self.fail(f"invented{n}@unisa.it")
-        self.fail("invented50@unisa.it", status=429)
+            self.fail(f"invented{n}@ente.test")
+        self.fail("invented50@ente.test", status=429)
         self.assert_locked()
         self.assert_open("192.0.2.10")
 
     def test_successful_sign_ins_consume_nothing(self):
         for n in range(49):
-            self.fail(f"invented{n}@unisa.it")
+            self.fail(f"invented{n}@ente.test")
         for _ in range(12):
             self.assert_open("127.0.0.1")
         self.assertEqual(self.delay_of_next(), 0)  # Nor do they slow the account down.
-        self.fail("one-more@unisa.it")
+        self.fail("one-more@ente.test")
         self.assert_locked()
 
     def test_a_flood_of_invented_emails_does_not_evict_a_counter(self):
         self.fail(times=5)
         flood = Browser()
         statuses = [
-            self.sign_in(f"invented{n}@unisa.it", "wrong", flood).status_code for n in range(300)
+            self.sign_in(f"invented{n}@ente.test", "wrong", flood).status_code for n in range(300)
         ]
         self.assertEqual((statuses.count(401), statuses.count(429)), (45, 255))
         self.assert_locked()
         for n in range(100):
-            self.sign_in(f"again{n}@unisa.it", "wrong", Browser("192.0.2.10"))
+            self.sign_in(f"again{n}@ente.test", "wrong", Browser("192.0.2.10"))
         self.assert_locked()
 
     def test_an_ipv6_network_counts_as_one_address(self):
@@ -255,7 +264,7 @@ class ThrottleTests(OAuthTestCase):
 
     def test_the_address_limit_is_per_ipv6_network_too(self):
         for n in range(50):
-            self.fail(f"invented{n}@unisa.it", address=f"2001:db8:9:9::{n + 1:x}")
+            self.fail(f"invented{n}@ente.test", address=f"2001:db8:9:9::{n + 1:x}")
         self.assert_locked(address="2001:db8:9:9::abcd")
 
     def test_ipv4_mapped_addresses_count_as_ipv4_and_not_as_one_network(self):
@@ -280,8 +289,8 @@ class ThrottleTests(OAuthTestCase):
 
     def test_the_delay_does_not_tell_whether_the_account_exists(self):
         for n in range(12):
-            self.fail("nobody@unisa.it", address=f"198.51.100.{n}")
-        self.assertEqual(self.delay_of_next("NOBODY@unisa.it"), 1.0)
+            self.fail("nobody@ente.test", address=f"198.51.100.{n}")
+        self.assertEqual(self.delay_of_next("NOBODY@ente.test"), 1.0)
         self.assertEqual(self.delay_of_next(), 0)
 
     def test_the_window_is_fixed_and_then_expires(self):

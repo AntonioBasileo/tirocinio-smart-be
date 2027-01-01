@@ -4,38 +4,15 @@ from datetime import date, time
 
 from django.test import SimpleTestCase
 
-from tirocinio.rules import (
+from tirocinio_smart.rules import (
     RuleViolation,
     clean_skills,
     entry_minutes,
     is_register_approvable,
-    is_student_email,
     overlaps,
 )
 
 TODAY = date(2026, 12, 30)
-
-
-class StudentEmailTests(SimpleTestCase):
-    def test_exact_domain_in_any_case(self):
-        for email in ("a.b@studenti.unisa.it", "A@STUDENTI.UNISA.IT"):
-            with self.subTest(email=email):
-                self.assertTrue(is_student_email(email))
-
-    def test_anything_else_is_rejected(self):
-        for email in (
-            "x@studenti.unisa.it.example.com",
-            "x@evil-studenti.unisa.it",
-            "x@sub.studenti.unisa.it",
-            "x@unisa.it",
-            "x@evil.com@studenti.unisa.it",
-            "@studenti.unisa.it",
-            "studenti.unisa.it",
-            "x@studenti.unisa.it ",
-            "",
-        ):
-            with self.subTest(email=email):
-                self.assertFalse(is_student_email(email))
 
 
 class SkillTests(SimpleTestCase):

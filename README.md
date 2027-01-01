@@ -4,25 +4,31 @@ Back end di Tirocinio Smart: Python 3.14, Django 5.2 (ORM, utenti, migrazioni, s
 (API REST sotto `/api`).
 Database: solo MySQL. Il contratto con il front end sta nel repository `tirocinio-smart-fe`.
 
-Sono sviluppati tutti gli endpoint del contratto, compresi disattivazione ed eliminazione degli utenti,
-correzione della matricola, interruzione di un tirocinio e sostituzione del delegato. L'IA manca: i due endpoint `recommendations` rispondono sempre
-`UNAVAILABLE`.
+È un'applicazione generica per la gestione dei tirocini: ogni ente promotore ha la propria copia, con il
+proprio database. Nome, logo e colori sono del front end.
+
+Sono sviluppati tutti gli endpoint del contratto. L'IA manca: i due endpoint `recommendations` rispondono
+sempre `UNAVAILABLE`.
 
 ## Come funziona
 
 Quattro ruoli, ciascuno con i propri endpoint:
 
-- **Studente:** sceglie il professore, chiede un tirocinio su un'offerta e compila il registro delle presenze.
-- **Professore:** segue i suoi studenti, propone offerte, approva richieste e registro.
-- **Delegato dell'azienda:** gestisce le offerte, approva richieste e giornate, lascia un feedback.
-- **Admin:** crea tutti gli account (studenti, professori, admin e, con l'azienda, il delegato), inserisce le
-  aziende, gestisce utenti, convenzioni e ore predefinite e interrompe tirocini.
+- **Tirocinante** (`TRAINEE`): sceglie il tutor promotore, chiede un tirocinio su un'offerta e compila il
+  registro delle presenze.
+- **Tutor del soggetto promotore** (`PROMOTER_TUTOR`): segue i suoi tirocinanti, propone offerte, attiva il
+  tirocinio, scrive nel registro e lo approva alla fine.
+- **Tutor del soggetto ospitante** (`HOST_TUTOR`): gestisce le proprie offerte, accetta le richieste, approva
+  le giornate e lascia un feedback. Vede solo i tirocinanti delle proprie offerte. Un soggetto ospitante può
+  averne più di uno.
+- **Admin** (`ADMIN`): crea tutti gli account, inserisce i soggetti ospitanti con il loro primo tutor, gestisce
+  utenti, convenzioni, offerte, impostazioni e ore predefinite e interrompe tirocini.
 
 Non ci sono registrazione autonoma, inviti né email: il back end non ne manda nessuna.
 
-Un tirocinio passa da `PENDING_PROFESSOR` a `PENDING_COMPANY`, `ACTIVE` e `COMPLETED`; può finire `REJECTED`,
-`CANCELLED` o `INTERRUPTED`. Diventa `COMPLETED` quando il professore approva il registro, a monte ore
-raggiunto.
+La richiesta di un tirocinio nasce `PENDING_HOST`; il tutor ospitante dell'offerta la accetta
+(`PENDING_PROMOTER`) e il tutor promotore la attiva (`ACTIVE`). Diventa `COMPLETED` quando il tutor promotore
+approva il registro, a monte ore raggiunto. Può finire `REJECTED`, `CANCELLED` o `INTERRUPTED`.
 
 Nel registro delle presenze si inseriscono e si correggono solo giornate dal giorno in cui il tirocinio è
 diventato attivo (`startedAt`, data italiana) fino a oggi.
@@ -38,17 +44,19 @@ OAuth2 authorization code con PKCE (`S256`), un solo client pubblico `tirocinio-
 2. `GET /api/oauth/authorize` usa il cookie e rimanda al `redirect_uri` con il codice; senza cookie rimanda
    alla pagina `/accedi` del front end.
 3. `POST /api/oauth/token` scambia il codice (e poi il refresh token) con un access token.
-4. Ogni richiesta porta `Authorization: Bearer <token>`, salvo quelle di accesso.
+4. Ogni richiesta porta `Authorization: Bearer <token>`, salvo quelle di accesso, `GET /api/app-config` e le
+   sonde.
 
 Il codice dura 60 secondi, l'access token 10 minuti; il refresh token cambia a ogni uso. Tutto finisce 8 ore
 dopo la password. `POST /api/auth/logout` chiude tutti i dispositivi.
 
 ### Utenti e password
 
-- **Creazione:** l'admin crea l'account con `POST /api/users` (per uno studente anche matricola, livello di
-  laurea, skill e, se vuole, il professore) o, per un delegato, con `POST /api/companies` e
-  `PUT /api/companies/{company_id}/delegate`. La risposta contiene una **password provvisoria**, che non si può più
-  rileggere: l'admin la consegna alla persona.
+- **Creazione:** l'admin crea l'account con `POST /api/users` (per un tirocinante anche skill e, se vuole,
+  codice identificativo e tutor promotore). I tutor ospitanti nascono con il soggetto ospitante
+  (`POST /api/host-organizations`, con la convenzione già attiva) o si aggiungono con
+  `POST /api/host-organizations/{host_organization_id}/tutors`. La risposta contiene una **password
+  provvisoria**, che non si può più rileggere: l'admin la consegna alla persona.
 - **Primo accesso:** con la password provvisoria `POST /api/auth/login` risponde 403
   `PASSWORD_CHANGE_REQUIRED` e non dà cookie né token. La persona ne sceglie una sua con
   `POST /api/auth/first-password` (`{ email, temporaryPassword, newPassword }`), che la fa anche accedere.
@@ -64,6 +72,27 @@ dopo la password. `POST /api/auth/logout` chiude tutti i dispositivi.
 Chi conosce la password provvisoria può usarla al posto del titolare finché questi non ne sceglie una sua:
 un admin potrebbe quindi accedere come un altro utente. È un rischio accettato; ogni reimpostazione lascia
 una notifica all'utente e una riga nel [log](#log-delle-azioni-dellamministratore).
+
+### Più tutor ospitanti
+
+- Disattivando un tutor ospitante che ha offerte, anche chiuse, l'admin indica chi subentra
+  (`replacementHostTutorId`, dello stesso soggetto). Il nuovo tutor vede richieste, tirocini, registri e
+  feedback di quelle offerte, anche conclusi.
+- Un tutor mai entrato viene **cancellato** invece che disattivato (risposta 204), e l'email torna libera.
+- L'admin può passare una singola offerta a un altro tutor con `PUT /api/offers/{offer_id}` (`hostTutorId`).
+
+### Regole e funzioni
+
+L'admin le imposta dall'app (`GET` e `PUT /api/settings/app`); le pagine le leggono da `GET /api/app-config`,
+pubblico. Senza impostazioni è tutto attivo e senza limiti.
+
+- **Funzioni:** feedback, proposte e suggerimenti. Spente rispondono 403 `FEATURE_DISABLED`; i dati restano,
+  nascosti.
+- **Regole:** codice identificativo obbligatorio, massimo di ore al giorno, giornate di sabato e domenica,
+  termine in giorni di calendario per inserire una giornata. Non sono retroattive.
+- Il `PUT` sostituisce tutto e porta la `version` letta: se un altro admin ha salvato, 409 `SETTINGS_CHANGED`.
+
+Le ore predefinite di un'offerta stanno a parte, in `/api/settings/internship-hours`.
 
 ### Notifiche
 
@@ -81,12 +110,13 @@ Ogni azione riuscita di un admin che cambia qualcosa scrive una riga sullo **sta
 terminale di `uvicorn`), solo dopo la conferma della transazione:
 
 ```
-2026-12-31 10:15:00,123 WARNING tirocinio.services.admin.actions: Administrator action: admin=<id> action=create_professor user=<id>
+2026-12-31 10:15:00,123 WARNING tirocinio_smart.services.admin.actions: Administrator action: admin=<id> action=create_promoter_tutor user=<id>
 ```
 
-Ci sono solo identificativi: mai email, nomi, matricole, motivi o password. Le righe sulle azioni che
-riguardano uno studente (creazione, reimpostazione, eliminazione, matricola, interruzione) non hanno l'id
-dello studente né del tirocinio, perché un log non si può ripulire quando lo studente viene eliminato. I
+Ci sono solo identificativi: mai email, nomi, codici, motivi o password (la riga sulle impostazioni ha i
+nuovi valori). Le righe sulle azioni che riguardano un tirocinante (creazione, reimpostazione,
+eliminazione, codice, interruzione) non hanno il suo id né quello del tirocinio, perché un log non si può
+ripulire quando il tirocinante viene eliminato. I
 comandi dati dal server (`createsuperuser`, `changepassword`) non vengono registrati. Il back end non salva
 il log su file: conservarlo, con la sua durata e chi può leggerlo, è compito di chi gestisce il server (per
 esempio redirigendo lo standard error o con journald). `--log-level` di uvicorn non cambia queste righe.
@@ -95,7 +125,7 @@ esempio redirigendo lo standard error o con journald). `--log-level` di uvicorn 
 
 Il log di accesso di uvicorn (standard output) mostra metodo, percorso ed esito, **senza identificativi né
 parametri**: ogni parte del percorso che non è scritta nelle rotte diventa `{id}` e tutto ciò che segue `?`
-(ricerche con nomi, email o matricole comprese) viene tolto, così dopo l'eliminazione di uno studente non
+(ricerche con nomi, email o codici comprese) viene tolto, così dopo l'eliminazione di un tirocinante non
 resta nulla di lui:
 
 ```
@@ -105,15 +135,19 @@ INFO:     127.0.0.1:50000 - "POST /api/users/{id}/erase HTTP/1.1" 204
 Lo fa l'applicazione (`api/access_log.py`), senza opzioni da ricordare. Restano gli indirizzi IP dei client.
 `--log-level trace` registra le richieste intere: non usarlo con dati veri.
 
-**Un proxy davanti al back end ha un proprio log di accesso**, che il back end non controlla: va configurato
-allo stesso modo (nessun identificativo nei percorsi, nessuna query string, né nel `Referer`) oppure spento.
-Vale anche per quello che serve il front end.
+**Nessun log deve contenere il `Referer`:** dopo l'accesso può portare il codice di
+`/auth/callback?code=…` nelle prime richieste a `/api`. Il back end non lo registra, né nel log di accesso né
+negli errori.
+
+**Un proxy o ingress davanti al back end ha un proprio log di accesso**, che il back end non controlla: va
+configurato allo stesso modo (nessun identificativo nei percorsi, nessuna query string, **nessun
+`Referer`**) oppure spento. Vale anche per quello che serve il front end.
 
 ### Risposte
 
 I corpi sono JSON in camelCase e non ammettono proprietà in più. Gli elenchi paginati accettano `page`,
 `size` (massimo 100) e, quasi tutti, `q` e `sort`. Gli errori sono `application/problem+json`
-(`{ status, code, detail, errors? }`), con i codici in `api/errors.py`; `token` e `revoke_token` usano il
+(`{ status, code, detail, errors?, limit? }`), con i codici in `api/errors.py`; `token` e `revoke_token` usano il
 formato OAuth2. Si controlla prima il ruolo (403), poi la proprietà: ciò che non si può vedere risponde 404.
 
 ## Struttura
@@ -121,7 +155,8 @@ formato OAuth2. Si controlla prima il ruolo (403), poi la proprietà: ciò che n
 | Cartella | Contenuto |
 | --- | --- |
 | `config/` | impostazioni, database, punto di ingresso ASGI |
-| `tirocinio/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), comandi |
+| `tirocinio_smart/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), comandi |
+| `scripts/` | `start.sh`, l'avvio del server (usato dall'immagine) |
 | `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (interceptor), `security.py` (chi può chiamare una rotta), `routing.py` (base dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
 
 ## Installazione
@@ -224,25 +259,58 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
   riservare a un secondo utente.
 - Le date sono salvate in UTC.
 
-Le migrazioni fino alla `0008` risultano applicate senza errori a un MySQL. La `0003` elimina la tabella
-del vecchio registro delle azioni con il suo contenuto.
-La `0005` rende attivo chi non aveva ancora accettato l'invito, con una password provvisoria già scaduta:
-l'admin gliene genera una. La `0006` elimina le tabelle degli inviti, dei link di recupero e delle
-registrazioni in sospeso, con il loro contenuto. Le variabili `DJANGO_EMAIL_*` rimaste in `.env.example` o
-nell'ambiente sono ignorate. La `0007` aggiunge le notifiche tra admin.
-
-La `0008` elimina le due tabelle, sempre vuote, che collegavano gli utenti a gruppi e permessi di Django: i
-ruoli stanno nella colonna `role` di `tirocinio_user`. Restano `auth_group`, `auth_group_permissions`,
+L'applicazione ha una sola migrazione, `0001_initial`, e crea tabelle `tirocinio_smart_*`. I ruoli stanno
+nella colonna `role` di `tirocinio_smart_user`. Restano `auth_group`, `auth_group_permissions`,
 `auth_permission` e `django_content_type`, che l'applicazione non usa: le creano le migrazioni di Django
-stesso (l'app `django.contrib.auth` serve per `createsuperuser`, `changepassword` e l'accesso) e toglierle
-farebbe fallire un database nuovo o un aggiornamento di Django. Lasciarle com'è: non vanno eliminate a mano.
+stesso (l'app `django.contrib.auth` serve per `createsuperuser`, `changepassword` e l'accesso). Lasciarle
+come sono: non vanno eliminate a mano.
 
 **Se `migrate` si interrompe a metà su MySQL, non rilanciarlo:** MySQL non annulla le modifiche alle tabelle
-già fatte, quindi il database resta a metà. Ripristinare il backup fatto prima, correggere la causa e solo
-allora rieseguire `migrate`. Fare sempre un backup prima di `migrate`.
+già fatte, quindi il database resta a metà. Sul primo avvio eliminare e ricreare il database; in seguito
+ripristinare il backup fatto prima. Correggere la causa e solo allora rieseguire `migrate`.
 
-Dopo `migrate`
-controllare che `SHOW CREATE TABLE tirocinio_internship` mostri `InnoDB` e `utf8mb4`.
+Dopo `migrate` controllare che `SHOW CREATE TABLE tirocinio_smart_internship` mostri `InnoDB` e `utf8mb4`.
+
+### Primo avvio su un database vuoto
+
+La versione generica non converte i dati di quella precedente: parte da un database **senza tabelle**.
+Prima di `migrate`, collegarsi con il client e le credenziali di `.env.example` e controllare, in sola
+lettura, che sia il database giusto e che sia vuoto:
+
+```sh
+mysql -h <host> -P <porta> -u <utente> -p <database>
+```
+
+```sql
+SELECT DATABASE(), CURRENT_USER(), @@hostname, @@port, VERSION();
+SHOW TABLES;   -- deve rispondere "Empty set"
+SHOW GRANTS;   -- devono esserci i permessi qui sopra sul database
+```
+
+Se ci sono tabelle, e solo se si è certi che il contenuto non serve, un amministratore del server salva una
+copia, elimina il database e lo ricrea:
+
+```sh
+mysqldump -h <host> -P <porta> -u <amministratore> -p --single-transaction <database> > backup.sql
+```
+
+```sql
+DROP DATABASE tirocinio_smart;
+CREATE DATABASE tirocinio_smart CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+```
+
+`backup.sql` contiene dati personali: proteggerlo e cancellarlo quando non serve più. I `GRANT` sul nome del
+database restano validi dopo `DROP DATABASE`.
+
+Su un database con le tabelle della versione precedente `migrate` non modifica nulla e si ferma con
+`InconsistentMigrationHistory: Migration oauth2_provider.0001_initial is applied before its dependency
+tirocinio_smart.0001_initial`: significa che il database non è stato ricreato.
+
+### Aggiornamento
+
+Back end e front end si aggiornano sempre insieme: le due versioni devono parlare lo stesso contratto. Per un
+rilascio con migrazioni: avvisare gli utenti, fermare il back end, fare il backup, eseguire `migrate`,
+avviare il nuovo back end e pubblicare il nuovo front end.
 
 ## Avvio
 
@@ -259,6 +327,16 @@ progetto:
 ```
 
 Non serve caricare le variabili nel terminale.
+
+Lo stesso avvio dell'immagine si può usare in locale, con l'ambiente virtuale nel `PATH`:
+
+```sh
+PATH="$PWD/.venv/bin:$PATH" scripts/start.sh --host 127.0.0.1
+```
+
+La configurazione è la stessa (`.env.example` o variabili d'ambiente), quindi si collega a quel database. Senza
+`--host 127.0.0.1` il server ascolta su tutte le interfacce, ed è raggiungibile dalla rete: con
+`DJANGO_DEBUG='true'` va evitato. Gli argomenti dello script passano a uvicorn.
 
 **PyCharm:** anche i pulsanti Run e Debug leggono `.env.example`, senza configurare variabili. Per il server creare
 una configurazione Python con "module name" `uvicorn`, parametri `config.asgi:app --port 8080` e cartella di
@@ -319,8 +397,15 @@ docker build -t tirocinio-smart-be .                          # per l'architettu
 docker build --platform linux/amd64 -t tirocinio-smart-be .   # per un cluster amd64
 ```
 
-- Nell'immagine entrano solo `manage.py`, `api/`, `config/`, `tirocinio/` e le dipendenze
+- Nell'immagine entrano solo `manage.py`, `api/`, `config/`, `tirocinio_smart/`, `scripts/` e le dipendenze
   (`.dockerignore` elenca ciò che entra, non ciò che resta fuori): `.env.example` non ci finisce.
+- Il comando dell'immagine è `sh scripts/start.sh`, che non esegue `migrate`. Lo script scrive sullo standard
+  error una riga all'avvio e una alla fine, con data, ora e codice di uscita: `INFO` per un arresto richiesto
+  (SIGTERM o SIGINT, di norma con codice 143), `ERROR` se il server termina da solo con un codice diverso da 0
+  o fallisce durante l'arresto. Il container esce con il codice del server.
+- Con SIGKILL sul container (per esempio memoria esaurita o tempo di arresto di Kubernetes scaduto) la riga
+  finale non può esserci. Se è ucciso il solo server, la riga riporta il codice 137. Quando scade l'attesa di 25
+  secondi di uvicorn le richieste ancora in corso vengono interrotte, ma l'arresto risulta comunque richiesto.
 - Il server ascolta sulla porta 8080 con l'utente 10001, e alla chiusura aspetta fino a 25 secondi le
   richieste in corso: `terminationGracePeriodSeconds` di almeno 35.
 - L'immagine base è fissata per digest. Va aggiornata a ogni patch di Python o di Debian; non va sostituita
@@ -364,6 +449,10 @@ Il server non esegue mai `migrate`. A ogni rilascio che ne ha, **un solo Job** c
 prima delle nuove copie: `python manage.py migrate`, dopo un backup e senza ripetizioni automatiche
 (`backoffLimit: 0`, `restartPolicy: Never`): vedi [sopra](#preparare-mysql) cosa fare se si interrompe.
 
+**`migrate` va eseguito e concluso prima di avviare la nuova versione**, anche al primo avvio:
+`/health/ready` controlla che il database risponda, non che abbia le tabelle, quindi una copia avviata
+prima risulterebbe pronta e risponderebbe con errori.
+
 Una volta per installazione: `python manage.py createsuperuser` (in un terminale dentro un contenitore,
 `kubectl exec -it`) e `python manage.py create_frontend_client https://<nome>/auth/callback`. Da pianificare:
 `python manage.py cleartokens`.
@@ -374,7 +463,8 @@ Una volta per installazione: `python manage.py createsuperuser` (in un terminale
 stretta possibile: chiunque vi stia dentro può dichiarare l'indirizzo client che vuole. Senza, tutti gli
 utenti risultano avere l'indirizzo dell'ingress (limite ai tentativi in comune) e lo schema `http`, e
 l'accesso risponde 403. Valgono le altre regole di [Prima della produzione](#prima-della-produzione). Il log
-di accesso dell'ingress registra id e ricerche con nomi ed email: va ridotto o disattivato.
+di accesso dell'ingress registra id, ricerche con nomi ed email e il `Referer` con il codice di accesso: va
+ridotto o disattivato.
 
 ### Note per il cluster
 
@@ -393,29 +483,30 @@ di accesso dell'ingress registra id e ricerche con nomi ed email: va ridotto o d
 Django possiede i dati (modello, migrazioni, utenti e password); tutto l'HTTP è di FastAPI. Non ci sono
 viste, URLconf né middleware di Django.
 
-- `api/routes/`, `api/schemas/`, `tirocinio/models/`, `tirocinio/services/` e `tirocinio/validators/` hanno
-  gli stessi cinque file: `student.py`, `admin.py`, `company.py` (delegato dell'azienda), `professor.py` e
+- `api/routes/`, `api/schemas/`, `tirocinio_smart/models/`, `tirocinio_smart/services/` e `tirocinio_smart/validators/` hanno
+  gli stessi cinque file: `trainee.py`, `admin.py`, `host_tutor.py`, `promoter_tutor.py` e
   `common.py` (nei servizi `common` è una cartella, vedi sotto). Ciò che riguarda un solo ruolo sta nel suo
   file; ciò che è usato da più ruoli, o è pubblico, sta in `common.py`, senza duplicati. Un endpoint con
   regole diverse per ruolo resta intero in `common.py`. Nessun file di ruolo importa quello di un altro
   ruolo, e `common.py` non importa i file di ruolo.
-- In `tirocinio/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
+- In `tirocinio_smart/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
   visibilità, pagine), `accounts.py` (accessi e password), `temporary_passwords.py`, `catalog.py` (offerte),
-  `internships.py`, `register.py` (registro, notifiche, feedback) e `health.py` (database
-  raggiungibile). Si importa il modulo che serve: `__init__.py` non riespone nulla.
-- I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
+  `internships.py`, `register.py` (registro, notifiche, feedback), `notifications.py` (invio delle notifiche),
+  `app_settings.py` (regole e funzioni), `audit.py` (log delle azioni) e `health.py` (database raggiungibile). Si importa il modulo che serve: `__init__.py` non riespone nulla.
+- I modelli restano nell'app `tirocinio_smart`: `tirocinio_smart/models/__init__.py` li importa tutti, perché Django
   li cerca lì.
 - Gli endpoint sono funzioni `def` (non `async`, salvo i due di salute, che non usano l'ORM): `DatabaseRoute` chiude la connessione nello stesso
   thread. Nei file di ruolo e in `common.py` si usa `router`, che nasce da `protected_router()`; in
   `common.py` le rotte pubbliche stanno su `public`. Chi può chiamarle lo dice l'annotazione, non il router:
   vedi [Dichiarare una rotta](#dichiarare-una-rotta). Un router nuovo usa `DatabaseRoute` (o `SecuredRoute`
   per funzioni `async`) e si aggiunge a `ROUTERS` in `api/routes/__init__.py`.
-- Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio/services/`, con le loro
+- Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio_smart/services/`, con le loro
   transazioni. Prima il ruolo (`AuthMiddleware`), poi il filtro di proprietà nella query: ciò che non
   si può vedere risponde 404. Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le
   righe, perché nel frattempo può essere stato revocato.
-- Le righe si bloccano sempre in quest'ordine: utenti, azienda, offerta, profilo dello studente, tirocinio.
-  Fanno eccezione le scritture del delegato e la sua sostituzione: prima l'azienda, poi il delegato.
+- Le righe si bloccano sempre in quest'ordine: amministratori, soggetto ospitante, offerta, altri utenti,
+  profilo del tirocinante, tirocinio. Una notifica blocca la riga del destinatario e di chi nomina: chi
+  tiene bloccato un soggetto ospitante può doverle attendere.
 - Le regole violate sono `RuleViolation`; stato e testo di ogni codice stanno in `api/errors.py`.
 - Richieste e risposte in `api/schemas/`: `Input` (proprietà in più rifiutate) e `Output`, camelCase sul
   filo; testi obbligatori con `_text` e facoltativi con `_optional_text`. Le risposte si compongono in
@@ -425,7 +516,7 @@ viste, URLconf né middleware di Django.
 - Errori sempre `application/problem+json` (`api/errors.py`), salvo il formato OAuth2 di `token` e
   `revoke_token`. Le eccezioni di dominio si traducono in `api/main.py`.
 - Per OAuth2 si usano validatore e backend di django-oauth-toolkit, non le sue viste
-  (`tirocinio/oauth.py`).
+  (`tirocinio_smart/oauth.py`).
 
 L'accesso è limitato a 5 tentativi ogni 15 minuti per indirizzo (per IPv6 la rete /64) e account, e a 50
 per indirizzo; dopo 11 tentativi falliti su un account da qualsiasi indirizzo, dal dodicesimo ogni
@@ -437,7 +528,7 @@ Ogni endpoint ha **una sola** annotazione di `api/security.py`, scritta **sotto*
 
 ```python
 @router.post("/proposals", status_code=201, dependencies=[JSON])
-@roles_allowed(models.Role.PROFESSOR)
+@roles_allowed(models.Role.PROMOTER_TUTOR)
 def propose(...): ...
 ```
 

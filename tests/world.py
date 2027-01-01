@@ -6,16 +6,17 @@ from datetime import UTC, date, datetime, time, timedelta
 from django.db import connection, transaction
 
 from tests.browser import Browser
-from tests.support import OAuthTestCase, make_user
-from tirocinio.models import (
-    Company,
+from tests.support import OAuthTestCase, make_host_organization, make_user
+from tirocinio_smart.models import (
+    AppSettings,
     Internship,
     Offer,
     RegisterEntry,
     Role,
-    StudentProfile,
+    TraineeProfile,
+    User,
 )
-from tirocinio.services.common import temporary_passwords
+from tirocinio_smart.services.common import temporary_passwords
 
 A_DAY = date(2026, 3, 10)
 # When the internships that have been active started: before every day of the tests.
@@ -26,38 +27,37 @@ def json_body(body):
     return json.dumps(body).encode()
 
 
-def make_student(email, number, professor=None, level="BACHELOR", **fields):
-    user = make_user(email, Role.STUDENT, **fields)
-    StudentProfile.objects.create(
-        user=user, student_number=number, degree_level=level, professor=professor
-    )
+def make_trainee(email, code, promoter_tutor=None, **fields):
+    user = make_user(email, Role.TRAINEE, **fields)
+    TraineeProfile.objects.create(user=user, trainee_code=code, promoter_tutor=promoter_tutor)
     return user
 
 
-def make_company_with(email, name, vat_number):
-    delegate = make_user(email, Role.COMPANY, first_name="Dele", last_name=name)
-    return Company.objects.create(name=name, vat_number=vat_number, delegate=delegate)
+def make_organization_with(email, name, vat_number):
+    return make_host_organization(email, vat_number, name, first_name="Dele", last_name=name)
 
 
-def make_offer(company, **fields):
+def make_offer(host_organization, **fields):
     fields.setdefault("title", "Stage")
     fields.setdefault("description", "Descrizione")
-    fields.setdefault("degree_level", "BACHELOR")
     fields.setdefault("required_hours", 4)
-    return Offer.objects.create(company=company, **fields)
+    if "host_tutor" not in fields:
+        tutors = User.objects.filter(host_organization=host_organization).order_by("email")
+        fields["host_tutor"] = getattr(host_organization, "host_tutor", None) or tutors[0]
+    return Offer.objects.create(host_organization=host_organization, **fields)
 
 
-def make_internship(student, professor, offer, status="ACTIVE", **fields):
+def make_internship(trainee, promoter_tutor, offer, status="ACTIVE", **fields):
     fields.setdefault("required_hours", offer.required_hours)
     if status in ("ACTIVE", "COMPLETED", "INTERRUPTED"):
         fields.setdefault("started_at", STARTED)
     return Internship.objects.create(
-        student=student, professor=professor, offer=offer, status=status, **fields
+        trainee=trainee, promoter_tutor=promoter_tutor, offer=offer, status=status, **fields
     )
 
 
 def make_entry(internship, start=9, end=11, day=A_DAY, status="PENDING", **fields):
-    fields.setdefault("created_by", internship.student)
+    fields.setdefault("created_by", internship.trainee)
     fields.setdefault("activity", "Lavoro")
     return RegisterEntry.objects.create(
         internship=internship,
@@ -74,12 +74,30 @@ def entry_body(start="09:00", end="11:00", day=A_DAY, activity="Lavoro"):
     return {"date": str(day), "startTime": start, "endTime": end, "activity": activity}
 
 
+def set_rules(**values):
+    """As saved by an administrator, by the names of the columns."""
+    AppSettings.objects.update_or_create(pk=1, defaults=values)
+
+
+def app_settings_body(version=1, **changes):
+    """The settings of a new copy, with `changes` given by the name of the JSON property."""
+    features = {"feedback": True, "proposals": True, "recommendations": True}
+    rules = {
+        "traineeCodeRequired": False,
+        "registerMaxHoursPerDay": None,
+        "registerWeekendsAllowed": True,
+        "registerEntryDeadlineDays": None,
+    }
+    for name, value in changes.items():
+        (features if name in features else rules)[name] = value
+    return {"version": version, "features": features, "rules": rules}
+
+
 def offer_body(**fields):
     return {
-        "companyId": None,
+        "hostTutorId": None,
         "title": "Sviluppo",
         "description": "Descrizione",
-        "degreeLevel": "BACHELOR",
         "requiredHours": 100,
         "hardSkills": ["Java"],
         "softSkills": [],
@@ -148,23 +166,25 @@ class WorldTestCase(ApiTestCase):
 
     def setUp(self):
         super().setUp()
-        self.admin = make_user("admin@unisa.it", Role.ADMIN)
-        self.professor = make_user("prof@unisa.it", Role.PROFESSOR, last_name="Bianchi")
-        self.other_professor = make_user("prof2@unisa.it", Role.PROFESSOR, last_name="Verdi")
-        self.student = make_student("s1@studenti.unisa.it", "0512100001", self.professor)
-        self.other_student = make_student(
-            "s2@studenti.unisa.it", "0512100002", self.other_professor
+        self.admin = make_user("admin@ente.test", Role.ADMIN)
+        self.promoter_tutor = make_user("prof@ente.test", Role.PROMOTER_TUTOR, last_name="Bianchi")
+        self.other_promoter_tutor = make_user(
+            "prof2@ente.test", Role.PROMOTER_TUTOR, last_name="Verdi"
         )
-        self.company = make_company_with("hr@acme.test", "Acme", "IT001")
-        self.other_company = make_company_with("hr@other.test", "Other", "IT002")
-        self.delegate = self.company.delegate
-        self.other_delegate = self.other_company.delegate
-        self.offer = make_offer(self.company)
+        self.trainee = make_trainee("s1@studenti.ente.test", "0512100001", self.promoter_tutor)
+        self.other_trainee = make_trainee(
+            "s2@studenti.ente.test", "0512100002", self.other_promoter_tutor
+        )
+        self.host_organization = make_organization_with("hr@acme.test", "Acme", "IT001")
+        self.other_host_organization = make_organization_with("hr@other.test", "Other", "IT002")
+        self.host_tutor = self.host_organization.host_tutor
+        self.other_host_tutor = self.other_host_organization.host_tutor
+        self.offer = make_offer(self.host_organization)
 
-    def internship(self, status="ACTIVE", student=None, professor=None, offer=None, **fields):
+    def internship(self, status="ACTIVE", trainee=None, promoter_tutor=None, offer=None, **fields):
         return make_internship(
-            student or self.student,
-            professor or self.professor,
+            trainee or self.trainee,
+            promoter_tutor or self.promoter_tutor,
             offer or self.offer,
             status,
             **fields,

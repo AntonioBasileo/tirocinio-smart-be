@@ -1,53 +1,52 @@
-"""The list of professors, the filters and the search by words (contract 0.8 §1, §6, §7)."""
+"""The list of promoter_tutors, the filters and the search by words (contract 0.8 §1, §6, §7)."""
 
 from tests.support import make_user
-from tests.world import WorldTestCase, make_student
-from tirocinio.models import Role
+from tests.world import WorldTestCase, make_trainee
+from tirocinio_smart.models import Role
 
 
-class ProfessorListTests(WorldTestCase):
+class PromoterTutorListTests(WorldTestCase):
     def test_the_email_is_for_the_administrator_only(self):
-        for user, email in ((self.admin, True), (self.student, False)):
-            found = self.ok(user, "GET", "/api/professors")
+        for user, email in ((self.admin, True), (self.trainee, False)):
+            found = self.ok(user, "GET", "/api/promoter-tutors")
             with self.subTest(role=user.role):
                 self.assertEqual(
                     found,
                     [
                         {
-                            "id": str(professor.id),
-                            "firstName": professor.first_name,
-                            "lastName": professor.last_name,
-                            "email": professor.email if email else None,
+                            "id": str(promoter_tutor.id),
+                            "firstName": promoter_tutor.first_name,
+                            "lastName": promoter_tutor.last_name,
+                            "email": promoter_tutor.email if email else None,
                         }
-                        for professor in (self.professor, self.other_professor)
+                        for promoter_tutor in (self.promoter_tutor, self.other_promoter_tutor)
                     ],
                 )
 
-    def test_only_active_professors(self):
-        make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
-        for user in (self.admin, self.student):
-            found = self.ok(user, "GET", "/api/professors")
+    def test_only_active_promoter_tutors(self):
+        make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
+        for user in (self.admin, self.trainee):
+            found = self.ok(user, "GET", "/api/promoter-tutors")
             self.assertEqual([p["lastName"] for p in found], ["Bianchi", "Verdi"])
 
     def test_nobody_else(self):
-        for user in (self.professor, self.delegate):
-            self.refused(user, "GET", "/api/professors", 403, "FORBIDDEN")
+        for user in (self.promoter_tutor, self.host_tutor):
+            self.refused(user, "GET", "/api/promoter-tutors", 403, "FORBIDDEN")
 
 
 class SearchTestCase(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.anna = make_student(
-            "s3@studenti.unisa.it",
+        self.anna = make_trainee(
+            "s3@studenti.ente.test",
             "0999900003",
-            self.professor,
-            level="MASTER",
+            self.promoter_tutor,
             first_name="Anna",
             last_name="Neri",
         )
-        self.mine = self.internship("ACTIVE", professor_approved_at="2026-01-01T00:00:00Z")
-        self.past = self.internship("COMPLETED", professor_approved_at="2025-01-01T00:00:00Z")
-        self.hers = self.internship("REJECTED", self.anna, rejected_by="COMPANY")
+        self.mine = self.internship("ACTIVE")
+        self.past = self.internship("COMPLETED")
+        self.hers = self.internship("REJECTED", self.anna, rejected_by="HOST")
 
     def found(self, user, path):
         answer = self.ok(user, "GET", path)
@@ -61,67 +60,43 @@ class WordTests(SearchTestCase):
         for query in ("Anna+Neri", "neri+ANNA", "ne+nn", "0999900003+anna"):
             with self.subTest(query=query):
                 self.assertEqual(self.found(self.admin, f"/api/users?q={query}"), anna)
-                self.assertEqual(self.found(self.professor, f"/api/students?q={query}"), anna)
+                self.assertEqual(self.found(self.promoter_tutor, f"/api/trainees?q={query}"), anna)
                 self.assertEqual(
                     self.found(self.admin, f"/api/internships?q={query}"), {str(self.hers.id)}
                 )
         for path in ("/api/users", "/api/internships"):
             self.assertEqual(self.found(self.admin, f"{path}?q=Anna+Rossi"), set())
 
-    def test_users_by_student_number(self):
+    def test_users_by_trainee_code(self):
         for query in ("0999900003", "99990"):
             self.assertEqual(self.found(self.admin, f"/api/users?q={query}"), {str(self.anna.id)})
         everyone = self.found(self.admin, "/api/users?size=100")
-        self.assertIn(str(self.professor.id), everyone)
+        self.assertIn(str(self.promoter_tutor.id), everyone)
 
-    def test_internships_by_student_number(self):
+    def test_internships_by_trainee_code(self):
         mine = {str(self.mine.id), str(self.past.id)}
         for query in ("0512100001", "121000", "0512100001+mario+stage"):
-            for user in (self.admin, self.professor, self.student):
+            for user in (self.admin, self.promoter_tutor, self.trainee):
                 with self.subTest(role=user.role, query=query):
                     self.assertEqual(self.found(user, f"/api/internships?q={query}"), mine)
 
-    def test_a_company_never_finds_by_student_number(self):
+    def test_a_host_organization_never_finds_by_trainee_code(self):
         for query in ("0512100001", "121000", "0", "0999900003", "mario+0512100001"):
             with self.subTest(query=query):
-                self.assertEqual(self.found(self.delegate, f"/api/internships?q={query}"), set())
+                self.assertEqual(self.found(self.host_tutor, f"/api/internships?q={query}"), set())
         mine = {str(self.mine.id), str(self.past.id)}
         for query in ("Rossi+Mario", "stage+mario", "acme+rossi"):
-            self.assertEqual(self.found(self.delegate, f"/api/internships?q={query}"), mine)
-        self.assertNotIn("0512100001", str(self.ok(self.delegate, "GET", "/api/internships")))
+            self.assertEqual(self.found(self.host_tutor, f"/api/internships?q={query}"), mine)
+        self.assertNotIn("0512100001", str(self.ok(self.host_tutor, "GET", "/api/internships")))
 
     def test_the_search_never_widens_the_visibility(self):
-        self.assertEqual(self.found(self.other_professor, "/api/internships?q=0512100001"), set())
-        self.assertEqual(self.found(self.student, "/api/internships?q=anna"), set())
+        self.assertEqual(
+            self.found(self.other_promoter_tutor, "/api/internships?q=0512100001"), set()
+        )
+        self.assertEqual(self.found(self.trainee, "/api/internships?q=anna"), set())
 
 
 class FilterTests(SearchTestCase):
-    def test_degree_level_of_the_students(self):
-        rossi, anna = str(self.student.id), str(self.anna.id)
-        for query, expected in (
-            ("", {rossi, anna}),
-            ("degreeLevel=BACHELOR", {rossi}),
-            ("degreeLevel=MASTER", {anna}),
-            ("degreeLevel=MASTER&q=neri&sort=lastName,desc", {anna}),
-            ("degreeLevel=MASTER&q=rossi", set()),
-        ):
-            with self.subTest(query=query):
-                self.assertEqual(self.found(self.professor, f"/api/students?{query}"), expected)
-        page = self.ok(self.professor, "GET", "/api/students?degreeLevel=MASTER&size=1&page=1")
-        self.assertEqual((page["total"], page["items"]), (1, []))
-
-    def test_wrong_degree_level(self):
-        for value in ("PHD", "bachelor", "BACHELOR,MASTER"):
-            with self.subTest(value=value):
-                self.refused(
-                    self.professor,
-                    "GET",
-                    f"/api/students?degreeLevel={value}",
-                    422,
-                    "VALIDATION_ERROR",
-                    field="degreeLevel",
-                )
-
     def test_status_can_be_repeated(self):
         mine, past, hers = (str(i.id) for i in (self.mine, self.past, self.hers))
         for query, expected in (
@@ -135,7 +110,7 @@ class FilterTests(SearchTestCase):
             with self.subTest(query=query):
                 self.assertEqual(self.found(self.admin, f"/api/internships?{query}"), expected)
         self.assertEqual(
-            self.found(self.other_professor, "/api/internships?status=ACTIVE&status=REJECTED"),
+            self.found(self.other_promoter_tutor, "/api/internships?status=ACTIVE&status=REJECTED"),
             set(),
         )
 

@@ -4,55 +4,55 @@ from datetime import UTC, date, datetime, timedelta
 
 from tests.support import frozen_at
 from tests.world import WorldTestCase, entry_body, make_entry
-from tirocinio.models import Internship, Notification, RegisterEntry
+from tirocinio_smart.models import Internship, Notification, RegisterEntry
 
 
 class RegisterTestCase(WorldTestCase):
     def setUp(self):
         super().setUp()
-        self.active = self.internship("ACTIVE", professor_approved_at="2026-01-01T00:00:00Z")
+        self.active = self.internship("ACTIVE")
         self.base = f"/api/internships/{self.active.id}/register"
         self.entries = self.base + "/entries"
 
     def add(self, start="09:00", end="11:00", user=None, **fields):
         body = entry_body(start, end, **fields)
-        return self.ok(user or self.student, "POST", self.entries, body, 201)
+        return self.ok(user or self.trainee, "POST", self.entries, body, 201)
 
     def read(self, user=None):
-        return self.ok(user or self.student, "GET", self.base)
+        return self.ok(user or self.trainee, "GET", self.base)
 
     def approve(self, *entries, status=204):
         seen = [{"id": e["id"], "version": e["version"]} for e in entries]
-        return self.ok(self.delegate, "POST", self.base + "/approvals", {"entries": seen}, status)
+        return self.ok(self.host_tutor, "POST", self.base + "/approvals", {"entries": seen}, status)
 
     def reject(self, entry, reason="Errata"):
         path = f"{self.entries}/{entry['id']}/reject"
         body = {"version": entry["version"], "reason": reason}
-        self.ok(self.delegate, "POST", path, body, 204)
+        self.ok(self.host_tutor, "POST", path, body, 204)
 
     def final(self, minutes, code=None):
         path = self.base + "/final-approval"
         body = {"approvedMinutes": minutes}
         if code:
-            self.refused(self.professor, "POST", path, 409, code, body)
+            self.refused(self.promoter_tutor, "POST", path, 409, code, body)
         else:
-            self.ok(self.professor, "POST", path, body, 204)
+            self.ok(self.promoter_tutor, "POST", path, body, 204)
 
     def current(self, entry):
         return next(e for e in self.read()["entries"] if e["id"] == entry["id"])
 
 
 class EntryTests(RegisterTestCase):
-    def test_an_entry_of_the_student_or_of_the_professor(self):
+    def test_an_entry_of_the_trainee_or_of_the_promoter_tutor(self):
         mine = self.add()
         self.assertEqual(
             (mine["minutes"], mine["version"], mine["status"], mine["startTime"]),
             (120, 1, "PENDING", "09:00"),
         )
-        self.assertEqual(mine["createdBy"]["role"], "STUDENT")
-        theirs = self.add("14:00", "15:30", self.professor)
-        self.assertEqual(theirs["createdBy"]["id"], str(self.professor.id))
-        for user in (self.student, self.professor, self.delegate):
+        self.assertEqual(mine["createdBy"]["role"], "TRAINEE")
+        theirs = self.add("14:00", "15:30", self.promoter_tutor)
+        self.assertEqual(theirs["createdBy"]["id"], str(self.promoter_tutor.id))
+        for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             found = self.read(user)
             self.assertEqual(
                 (found["requiredMinutes"], found["loggedMinutes"], found["approvedMinutes"]),
@@ -80,7 +80,7 @@ class EntryTests(RegisterTestCase):
         ):
             with self.subTest(start=start, end=end):
                 body = entry_body(start, end)
-                self.refused(self.student, "POST", self.entries, 409, "ENTRY_OVERLAP", body)
+                self.refused(self.trainee, "POST", self.entries, 409, "ENTRY_OVERLAP", body)
         self.add("08:00", "09:00")  # Touching.
         self.add("11:00", "12:00")
         self.add("09:00", "11:00", day=date(2026, 3, 11))
@@ -90,9 +90,9 @@ class EntryTests(RegisterTestCase):
         first = self.add("09:00", "11:00")
         second = self.add("12:00", "13:00")
         path = f"{self.entries}/{second['id']}"
-        self.refused(self.student, "PUT", path, 409, "ENTRY_OVERLAP", entry_body("10:00", "12:30"))
+        self.refused(self.trainee, "PUT", path, 409, "ENTRY_OVERLAP", entry_body("10:00", "12:30"))
         self.assertEqual(self.current(second)["version"], 1)
-        changed = self.ok(self.student, "PUT", path, entry_body("12:30", "13:30"))
+        changed = self.ok(self.trainee, "PUT", path, entry_body("12:30", "13:30"))
         self.assertEqual((changed["version"], changed["minutes"]), (2, 60))
         self.assertEqual(self.current(first)["version"], 1)
 
@@ -103,15 +103,15 @@ class EntryTests(RegisterTestCase):
             (entry_body(day=date(2099, 1, 1)), "ENTRY_IN_FUTURE"),
         ):
             with self.subTest(code=code, body=body):
-                self.refused(self.student, "POST", self.entries, 422, code, body)
+                self.refused(self.trainee, "POST", self.entries, 422, code, body)
         self.assertFalse(RegisterEntry.objects.exists())
 
     def test_today_is_the_italian_day(self):
-        self.bearer(self.student)
+        self.bearer(self.trainee)
         with frozen_at(datetime(2026, 6, 30, 22, 30, tzinfo=UTC)):  # 00:30 of 1 July in Italy.
             self.add(day=date(2026, 7, 1))
             body = entry_body(day=date(2026, 7, 2))
-            self.refused(self.student, "POST", self.entries, 422, "ENTRY_IN_FUTURE", body)
+            self.refused(self.trainee, "POST", self.entries, 422, "ENTRY_IN_FUTURE", body)
 
     def test_malformed_fields(self):
         good = entry_body()
@@ -129,7 +129,7 @@ class EntryTests(RegisterTestCase):
             with self.subTest(field=field, value=value[:20]):
                 body = good | {field: value}
                 self.refused(
-                    self.student,
+                    self.trainee,
                     "POST",
                     self.entries,
                     422,
@@ -142,9 +142,9 @@ class EntryTests(RegisterTestCase):
     def test_delete(self):
         entry = self.add()
         path = f"{self.entries}/{entry['id']}"
-        self.ok(self.professor, "DELETE", path, status=204)
-        self.refused(self.student, "DELETE", path, 404, "NOT_FOUND")
-        self.refused(self.student, "PUT", path, 404, "NOT_FOUND", entry_body())
+        self.ok(self.promoter_tutor, "DELETE", path, status=204)
+        self.refused(self.trainee, "DELETE", path, 404, "NOT_FOUND")
+        self.refused(self.trainee, "PUT", path, 404, "NOT_FOUND", entry_body())
 
 
 class ApprovalTests(RegisterTestCase):
@@ -158,14 +158,14 @@ class ApprovalTests(RegisterTestCase):
         self.assertTrue(all(e["approvedAt"] for e in found["entries"]))
         self.assertEqual((found["approvedMinutes"], found["loggedMinutes"]), (180, 180))
         path = f"{self.entries}/{first['id']}"
-        self.refused(self.student, "PUT", path, 409, "ENTRY_LOCKED", entry_body("15:00", "16:00"))
-        self.refused(self.professor, "DELETE", path, 409, "ENTRY_LOCKED")
+        self.refused(self.trainee, "PUT", path, 409, "ENTRY_LOCKED", entry_body("15:00", "16:00"))
+        self.refused(self.promoter_tutor, "DELETE", path, 409, "ENTRY_LOCKED")
 
     def test_a_changed_entry_is_not_approved_and_nothing_else_is(self):
         first, second = self.add(), self.add("12:00", "13:00")
-        self.ok(self.student, "PUT", f"{self.entries}/{second['id']}", entry_body("12:00", "14:00"))
+        self.ok(self.trainee, "PUT", f"{self.entries}/{second['id']}", entry_body("12:00", "14:00"))
         body = {"entries": [{"id": e["id"], "version": 1} for e in (first, second)]}
-        self.refused(self.delegate, "POST", self.base + "/approvals", 409, "ENTRY_CHANGED", body)
+        self.refused(self.host_tutor, "POST", self.base + "/approvals", 409, "ENTRY_CHANGED", body)
         self.assertEqual({e["status"] for e in self.read()["entries"]}, {"PENDING"})
         self.approve(self.current(first), self.current(second))
 
@@ -175,7 +175,7 @@ class ApprovalTests(RegisterTestCase):
             self.add("12:00", "13:00"),
             self.add("14:00", "15:00"),
         )
-        self.ok(self.student, "DELETE", f"{self.entries}/{deleted['id']}", status=204)
+        self.ok(self.trainee, "DELETE", f"{self.entries}/{deleted['id']}", status=204)
         self.approve(approved)
         self.reject(rejected)
         for entry, version, code in (
@@ -188,7 +188,7 @@ class ApprovalTests(RegisterTestCase):
             seen = {"id": entry["id"], "version": version}
             with self.subTest(code=code, version=version):
                 self.refused(
-                    self.delegate,
+                    self.host_tutor,
                     "POST",
                     self.base + "/approvals",
                     409,
@@ -196,7 +196,7 @@ class ApprovalTests(RegisterTestCase):
                     {"entries": [seen]},
                 )
                 self.refused(
-                    self.delegate,
+                    self.host_tutor,
                     "POST",
                     f"{self.entries}/{entry['id']}/reject",
                     409,
@@ -213,7 +213,7 @@ class ApprovalTests(RegisterTestCase):
             ("REJECTED", "Errata", 2),
         )
         self.assertEqual(self.read()["loggedMinutes"], 0)
-        fixed = self.ok(self.student, "PUT", f"{self.entries}/{entry['id']}", entry_body())
+        fixed = self.ok(self.trainee, "PUT", f"{self.entries}/{entry['id']}", entry_body())
         self.assertEqual(
             (fixed["status"], fixed["rejectionReason"], fixed["version"]), ("PENDING", None, 3)
         )
@@ -228,7 +228,7 @@ class ApprovalTests(RegisterTestCase):
             {"entries": [{"id": str(self.active.id), "version": "1"}]},
         ):
             with self.subTest(body=body):
-                self.refused(self.delegate, "POST", path, 422, "VALIDATION_ERROR", body)
+                self.refused(self.host_tutor, "POST", path, 422, "VALIDATION_ERROR", body)
 
 
 class RegisterRuleTests(RegisterTestCase):
@@ -237,18 +237,18 @@ class RegisterRuleTests(RegisterTestCase):
         self.approve(approved)
         self.reject(rejected)
         body = entry_body("10:00", "10:30")
-        self.refused(self.student, "POST", self.entries, 409, "ENTRY_OVERLAP", body)
+        self.refused(self.trainee, "POST", self.entries, 409, "ENTRY_OVERLAP", body)
         self.add("12:00", "13:00")
         # The rejected one cannot be corrected onto hours taken meanwhile.
         path = f"{self.entries}/{rejected['id']}"
         body = entry_body("12:30", "14:00")
-        self.refused(self.student, "PUT", path, 409, "ENTRY_OVERLAP", body)
+        self.refused(self.trainee, "PUT", path, 409, "ENTRY_OVERLAP", body)
         self.assertEqual(self.current(rejected)["status"], "REJECTED")
 
     def test_a_rejected_entry_can_be_deleted(self):
         entry = self.add()
         self.reject(entry)
-        self.ok(self.student, "DELETE", f"{self.entries}/{entry['id']}", status=204)
+        self.ok(self.trainee, "DELETE", f"{self.entries}/{entry['id']}", status=204)
         self.assertFalse(RegisterEntry.objects.exists())
 
     def test_a_rejection_needs_a_reason(self):
@@ -256,15 +256,15 @@ class RegisterRuleTests(RegisterTestCase):
         path = f"{self.entries}/{entry['id']}/reject"
         for body in ({"version": 1}, {"version": 1, "reason": "  "}):
             with self.subTest(body=body):
-                self.refused(self.delegate, "POST", path, 422, "VALIDATION_ERROR", body)
+                self.refused(self.host_tutor, "POST", path, 422, "VALIDATION_ERROR", body)
         self.assertEqual(self.current(entry)["status"], "PENDING")
 
     def test_one_entry_of_another_register_and_nothing_is_approved(self):
         entry = self.add()
-        other = make_entry(self.internship("ACTIVE", self.other_student, self.other_professor))
+        other = make_entry(self.internship("ACTIVE", self.other_trainee, self.other_promoter_tutor))
         seen = [{"id": i, "version": 1} for i in (entry["id"], str(other.id))]
         self.refused(
-            self.delegate,
+            self.host_tutor,
             "POST",
             self.base + "/approvals",
             409,
@@ -278,19 +278,19 @@ class RegisterRuleTests(RegisterTestCase):
         path = f"{self.entries}/{entry['id']}"
         for user, status, code in (
             (self.admin, 403, "FORBIDDEN"),
-            (self.delegate, 403, "FORBIDDEN"),
-            (self.other_student, 404, "NOT_FOUND"),
-            (self.other_professor, 404, "NOT_FOUND"),
+            (self.host_tutor, 403, "FORBIDDEN"),
+            (self.other_trainee, 404, "NOT_FOUND"),
+            (self.other_promoter_tutor, 404, "NOT_FOUND"),
         ):
             with self.subTest(user=user.email):
                 body = entry_body("15:00", "16:00")
                 self.refused(user, "POST", self.entries, status, code, body)
                 self.refused(user, "PUT", path, status, code, body)
                 self.refused(user, "DELETE", path, status, code)
-        for user in (self.student, self.professor, self.admin, self.other_delegate):
+        for user in (self.trainee, self.promoter_tutor, self.admin, self.other_host_tutor):
             with self.subTest(approver=user.email):
                 seen = {"entries": [{"id": entry["id"], "version": 1}]}
-                status = 404 if user == self.other_delegate else 403
+                status = 404 if user == self.other_host_tutor else 403
                 response = self.call(user, "POST", self.base + "/approvals", seen)
                 self.assertEqual(response.status_code, status, response.content)
         self.refused(self.admin, "GET", self.base, 403, "FORBIDDEN")
@@ -324,7 +324,7 @@ class StartDayTests(RegisterTestCase):
     def test_adding_and_changing(self):
         first, today = date(2026, 3, 10), self.NOW.date()
         with frozen_at(self.NOW):
-            for user, hours in ((self.student, "09"), (self.professor, "14")):
+            for user, hours in ((self.trainee, "09"), (self.promoter_tutor, "14")):
                 start, end = f"{hours}:00", f"{hours}:30"
                 with self.subTest(role=user.role):
                     before = date(2026, 3, 9)
@@ -340,7 +340,7 @@ class StartDayTests(RegisterTestCase):
         """A refused entry does not count, and does not notify."""
         with frozen_at(self.NOW):
             self.assert_too_early(
-                self.student, "POST", self.entries, date(2026, 3, 9), "09:00", "18:00"
+                self.trainee, "POST", self.entries, date(2026, 3, 9), "09:00", "18:00"
             )
         self.assertFalse(Notification.objects.exists())
 
@@ -357,7 +357,7 @@ class StartDayTests(RegisterTestCase):
             self._bearers.clear()
             with self.subTest(started=started), frozen_at(now):
                 before = first - timedelta(days=1)
-                self.assert_too_early(self.student, "POST", self.entries, before)
+                self.assert_too_early(self.trainee, "POST", self.entries, before)
                 self.add(day=first)
 
     def test_an_entry_from_before_the_start(self):
@@ -366,9 +366,9 @@ class StartDayTests(RegisterTestCase):
         other = make_entry(self.active, 14, 15, day=date(2026, 3, 9))
         path = f"{self.entries}/{old.id}"
         with frozen_at(self.NOW):
-            for user in (self.student, self.professor):
+            for user in (self.trainee, self.promoter_tutor):
                 self.assert_too_early(user, "PUT", path, old.date, "09:00", "12:00")
-            self.ok(self.student, "DELETE", f"{self.entries}/{other.id}", status=204)
+            self.ok(self.trainee, "DELETE", f"{self.entries}/{other.id}", status=204)
             self.approve({"id": str(old.id), "version": 1})
             self.final(240)
 
@@ -376,13 +376,13 @@ class StartDayTests(RegisterTestCase):
         old = make_entry(self.active, day=date(2026, 3, 9))
         with frozen_at(self.NOW):
             body = entry_body(day=date(2026, 3, 10))
-            self.ok(self.student, "PUT", f"{self.entries}/{old.id}", body)
+            self.ok(self.trainee, "PUT", f"{self.entries}/{old.id}", body)
 
     def test_an_internship_not_active_answers_first(self):
         Internship.objects.filter(pk=self.active.pk).update(status="INTERRUPTED")
         body = entry_body(day=date(2026, 3, 9))
         with frozen_at(self.NOW):
-            self.refused(self.student, "POST", self.entries, 409, "INTERNSHIP_NOT_ACTIVE", body)
+            self.refused(self.trainee, "POST", self.entries, 409, "INTERNSHIP_NOT_ACTIVE", body)
 
     def test_the_real_approval_and_a_new_internship_after_an_interruption(self):
         Internship.objects.all().delete()
@@ -390,13 +390,13 @@ class StartDayTests(RegisterTestCase):
             self._bearers.clear()
             with self.subTest(started=started), frozen_at(started):
                 body = {"offerId": str(self.offer.id)}
-                made = self.ok(self.student, "POST", "/api/internships", body, 201)
+                made = self.ok(self.trainee, "POST", "/api/internships", body, 201)
                 path = f"/api/internships/{made['id']}"
-                self.ok(self.professor, "POST", path + "/approve")
-                self.ok(self.delegate, "POST", path + "/approve")
+                self.ok(self.host_tutor, "POST", path + "/approve")
+                self.ok(self.promoter_tutor, "POST", path + "/approve")
                 self.entries = path + "/register/entries"
                 before = started.date() - timedelta(days=1)
-                self.assert_too_early(self.student, "POST", self.entries, before)
+                self.assert_too_early(self.trainee, "POST", self.entries, before)
                 self.add(day=started.date())
                 self.ok(self.admin, "POST", path + "/interrupt", {"reason": "x"})
 
@@ -415,13 +415,13 @@ class FinalApprovalTests(RegisterTestCase):
         self.reject(third)
         self.final(240, "REGISTER_NOT_APPROVABLE")
         self.final(999, "REGISTER_NOT_APPROVABLE")  # It wins over REGISTER_CHANGED.
-        self.ok(self.student, "DELETE", f"{self.entries}/{third['id']}", status=204)
+        self.ok(self.trainee, "DELETE", f"{self.entries}/{third['id']}", status=204)
         self.final(239, "REGISTER_CHANGED")
         self.final(240)
 
         found = self.read()
-        self.assertEqual(found["finalApproval"]["professorId"], str(self.professor.id))
-        done = self.ok(self.student, "GET", f"/api/internships/{self.active.id}")
+        self.assertEqual(found["finalApproval"]["promoterTutorId"], str(self.promoter_tutor.id))
+        done = self.ok(self.trainee, "GET", f"/api/internships/{self.active.id}")
         self.assertEqual((done["status"], done["approvedMinutes"]), ("COMPLETED", 240))
         self.assertIsNotNone(done["completedAt"])
         self.final(240, "INTERNSHIP_NOT_ACTIVE")
@@ -436,12 +436,12 @@ class InactiveInternshipTests(RegisterTestCase):
     def writes(self):
         seen = {"entries": [{"id": str(self.entry.id), "version": 1}]}
         return (
-            (self.student, "POST", self.entries, entry_body("14:00", "15:00")),
-            (self.student, "PUT", self.path, entry_body()),
-            (self.professor, "DELETE", self.path, None),
-            (self.delegate, "POST", self.base + "/approvals", seen),
-            (self.delegate, "POST", self.path + "/reject", {"version": 1, "reason": "no"}),
-            (self.professor, "POST", self.base + "/final-approval", {"approvedMinutes": 0}),
+            (self.trainee, "POST", self.entries, entry_body("14:00", "15:00")),
+            (self.trainee, "PUT", self.path, entry_body()),
+            (self.promoter_tutor, "DELETE", self.path, None),
+            (self.host_tutor, "POST", self.base + "/approvals", seen),
+            (self.host_tutor, "POST", self.path + "/reject", {"version": 1, "reason": "no"}),
+            (self.promoter_tutor, "POST", self.base + "/final-approval", {"approvedMinutes": 0}),
         )
 
     def set_status(self, status):
@@ -449,7 +449,7 @@ class InactiveInternshipTests(RegisterTestCase):
         self.active.save()
 
     def test_nothing_is_written_unless_active(self):
-        for status in ("PENDING_COMPANY", "COMPLETED", "CANCELLED"):
+        for status in ("PENDING_PROMOTER", "COMPLETED", "CANCELLED"):
             self.set_status(status)
             for user, method, path, body in self.writes():
                 with self.subTest(status=status, method=method, path=path):
@@ -461,7 +461,7 @@ class InactiveInternshipTests(RegisterTestCase):
     def test_malformed_fields_come_first(self):
         self.set_status("COMPLETED")
         body = entry_body() | {"startTime": "x"}
-        self.refused(self.student, "POST", self.entries, 422, "VALIDATION_ERROR", body)
+        self.refused(self.trainee, "POST", self.entries, 422, "VALIDATION_ERROR", body)
 
     def test_an_entry_that_does_not_exist_is_404_first(self):
         """Contract §8: checked after 404; PUT and DELETE of a missing entry answer 404."""
@@ -469,7 +469,7 @@ class InactiveInternshipTests(RegisterTestCase):
         path = f"{self.entries}/{self.active.id}"
         for method, body in (("PUT", entry_body()), ("DELETE", None)):
             with self.subTest(method=method):
-                self.refused(self.student, method, path, 404, "NOT_FOUND", body)
+                self.refused(self.trainee, method, path, 404, "NOT_FOUND", body)
 
     def test_it_comes_before_the_rules_on_dates_times_and_overlaps(self):
         """Contract 0.7 §8: after 401, 403, 404 and the 422 on the form of the fields only."""
@@ -482,58 +482,60 @@ class InactiveInternshipTests(RegisterTestCase):
         ):
             for method, path in (("POST", self.entries), ("PUT", self.path)):
                 with self.subTest(rule=name, method=method):
-                    self.refused(self.student, method, path, 409, "INTERNSHIP_NOT_ACTIVE", body)
+                    self.refused(self.trainee, method, path, 409, "INTERNSHIP_NOT_ACTIVE", body)
 
 
 class HoursNotificationTests(RegisterTestCase):
     def notifications(self):
-        return self.ok(self.student, "GET", "/api/notifications")["items"]
+        return self.ok(self.trainee, "GET", "/api/notifications")["items"]
 
     def test_once_when_the_logged_hours_reach_the_required_ones(self):
         self.add("09:00", "12:00")
         self.assertEqual(self.notifications(), [])
-        last = self.add("13:00", "14:00", self.professor)
+        last = self.add("13:00", "14:00", self.promoter_tutor)
         (notification,) = self.notifications()
         self.assertEqual(
             (notification["type"], notification["internshipId"]),
             ("HOURS_REACHED", str(self.active.id)),
         )
         self.assertIsNone(notification["offerTitle"])
-        self.ok(self.student, "DELETE", f"{self.entries}/{last['id']}", status=204)
+        self.ok(self.trainee, "DELETE", f"{self.entries}/{last['id']}", status=204)
         self.add("13:00", "16:00")
         self.assertEqual(len(self.notifications()), 1)
-        self.assertEqual(self.ok(self.professor, "GET", "/api/notifications")["items"], [])
+        self.assertEqual(self.ok(self.promoter_tutor, "GET", "/api/notifications")["items"], [])
 
     def test_reached_by_changing_an_entry(self):
         entry = self.add("09:00", "10:00")
-        self.ok(self.student, "PUT", f"{self.entries}/{entry['id']}", entry_body("09:00", "13:00"))
+        self.ok(self.trainee, "PUT", f"{self.entries}/{entry['id']}", entry_body("09:00", "13:00"))
         self.assertEqual(len(self.notifications()), 1)
 
     def test_mark_read(self):
         self.add("09:00", "13:00")
         (notification,) = self.notifications()
         path = f"/api/notifications/{notification['id']}/read"
-        self.ok(self.student, "POST", path, status=204)
+        self.ok(self.trainee, "POST", path, status=204)
         read_at = self.notifications()[0]["readAt"]
         self.assertIsNotNone(read_at)
-        self.ok(self.student, "POST", path, status=204)
+        self.ok(self.trainee, "POST", path, status=204)
         self.assertEqual(self.notifications()[0]["readAt"], read_at)
 
 
 class FeedbackTests(WorldTestCase):
     def test_only_while_active_or_completed(self):
-        internship = self.internship("PENDING_COMPANY")
+        internship = self.internship("PENDING_PROMOTER")
         path = f"/api/internships/{internship.id}/feedback"
         body = {"text": "Bene"}
-        for status in ("PENDING_COMPANY", "REJECTED", "CANCELLED"):
-            fields = {"status": status, "professor_approved_at": datetime(2026, 1, 1, tzinfo=UTC)}
+        for status in ("PENDING_PROMOTER", "REJECTED", "CANCELLED"):
+            fields = {
+                "status": status,
+            }
             Internship.objects.filter(pk=internship.pk).update(**fields)
             with self.subTest(status=status):
-                self.refused(self.delegate, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", body)
+                self.refused(self.host_tutor, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", body)
         for status in ("ACTIVE", "COMPLETED"):
             Internship.objects.filter(pk=internship.pk).update(status=status)
-            self.ok(self.delegate, "POST", path, body, 201)
-        texts = self.ok(self.professor, "GET", path)
+            self.ok(self.host_tutor, "POST", path, body, 201)
+        texts = self.ok(self.promoter_tutor, "GET", path)
         self.assertEqual(len(texts), 2)
         self.assertGreaterEqual(texts[0]["createdAt"], texts[1]["createdAt"])
 
@@ -543,7 +545,7 @@ class FeedbackTests(WorldTestCase):
         for text in ("", "  ", "x" * 5001):
             with self.subTest(length=len(text)):
                 self.refused(
-                    self.delegate,
+                    self.host_tutor,
                     "POST",
                     path,
                     422,
@@ -551,4 +553,4 @@ class FeedbackTests(WorldTestCase):
                     {"text": text},
                     field="text",
                 )
-        self.ok(self.delegate, "POST", path, {"text": "x" * 5000}, 201)
+        self.ok(self.host_tutor, "POST", path, {"text": "x" * 5000}, 201)

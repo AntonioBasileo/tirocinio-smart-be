@@ -1,4 +1,4 @@
-"""Creation of the accounts, deactivation with hand over, erasure of a student and change of
+"""Creation of the accounts, deactivation with hand over, erasure of a trainee and change of
 password."""
 
 import json
@@ -15,35 +15,34 @@ from tests.world import (
     WorldTestCase,
     database_rows,
     make_entry,
-    make_student,
+    make_trainee,
 )
-from tirocinio.models import (
-    Company,
+from tirocinio_smart.models import (
     Feedback,
+    HostOrganization,
     Internship,
     LoginSession,
     Notification,
     Proposal,
     RegisterEntry,
     Role,
-    StudentProfile,
+    TraineeProfile,
     User,
 )
-from tirocinio.services import admin as admin_services
+from tirocinio_smart.services import admin as admin_services
 
 NEW_PASSWORD = secrets.token_urlsafe(16)
 
 
-def person(email="new@unisa.it", role="PROFESSOR", **fields):
+def person(email="new@ente.test", role="PROMOTER_TUTOR", **fields):
     return {"email": email, "firstName": "Anna", "lastName": "Neri", "role": role} | fields
 
 
-def student(email="new@studenti.unisa.it", **fields):
+def trainee(email="new@studenti.ente.test", **fields):
     return (
-        person(email, "STUDENT")
+        person(email, "TRAINEE")
         | {
-            "studentNumber": "0512100009",
-            "degreeLevel": "MASTER",
+            "traineeCode": "0512100009",
             "hardSkills": [" Java ", "java", ""],
             "softSkills": [],
         }
@@ -51,18 +50,22 @@ def student(email="new@studenti.unisa.it", **fields):
     )
 
 
-def company_body(email="boss@acme.test", vat="it 123", **fields):
-    delegate = {"email": email, "firstName": "Luca", "lastName": "Capo"}
-    return {"name": "Nuova", "vatNumber": vat, "delegate": delegate} | fields
+def host_organization_body(email="boss@acme.test", vat="it 123", **fields):
+    host_tutor = {"email": email, "firstName": "Luca", "lastName": "Capo"}
+    return {"name": "Nuova", "vatNumber": vat, "tutor": host_tutor} | fields
 
 
 class CreationTestCase(ApiTestCase):
     def setUp(self):
         super().setUp()
-        self.admin = make_user("admin@unisa.it", Role.ADMIN)
+        self.admin = make_user("admin@ente.test", Role.ADMIN)
 
     def counts(self):
-        return User.objects.count(), StudentProfile.objects.count(), Company.objects.count()
+        return (
+            User.objects.count(),
+            TraineeProfile.objects.count(),
+            HostOrganization.objects.count(),
+        )
 
     def create(self, body, status=201, path="/api/users"):
         return self.ok(self.admin, "POST", path, body, status)
@@ -85,43 +88,43 @@ class CreationTestCase(ApiTestCase):
 
 
 class NewUserTests(CreationTestCase):
-    def test_a_professor_and_an_administrator(self):
-        for role in ("PROFESSOR", "ADMIN"):
+    def test_a_promoter_tutor_and_an_administrator(self):
+        for role in ("PROMOTER_TUTOR", "ADMIN"):
             with self.subTest(role=role):
-                made = self.create(person(f" New.{role}@Unisa.IT ", role))
+                made = self.create(person(f" New.{role}@Ente.Test ", role))
                 user = made["user"]
                 self.assertEqual(
                     (user["email"], user["role"], user["status"], user["mustChangePassword"]),
-                    (f"new.{role.lower()}@unisa.it", role, "ACTIVE", True),
+                    (f"new.{role.lower()}@ente.test", role, "ACTIVE", True),
                 )
                 self.assertEqual(len(made["temporaryPassword"]), 16)
                 self.assertEqual(user["temporaryPasswordExpiresAt"], made["expiresAt"])
-                self.assertIsNone(user["studentNumber"])
+                self.assertIsNone(user["traineeCode"])
                 self.assertEqual(self.first_access(made)["role"], role)
 
-    def test_a_student_comes_with_the_profile(self):
-        professor = make_user("prof@unisa.it", Role.PROFESSOR)
-        for index, professor_id in enumerate((None, str(professor.id))):
-            with self.subTest(professor=professor_id):
+    def test_a_trainee_comes_with_the_profile(self):
+        promoter_tutor = make_user("prof@ente.test", Role.PROMOTER_TUTOR)
+        for index, promoter_tutor_id in enumerate((None, str(promoter_tutor.id))):
+            with self.subTest(promoter_tutor=promoter_tutor_id):
                 made = self.create(
-                    student(
-                        f"N{index}@Studenti.Unisa.it",
-                        studentNumber=f" 05{index} ",
-                        professorId=professor_id,
+                    trainee(
+                        f"N{index}@Studenti.Ente.Test",
+                        traineeCode=f" 05{index} ",
+                        promoterTutorId=promoter_tutor_id,
                     )
                 )
-                self.assertEqual(made["user"]["studentNumber"], f"05{index}")
-                profile = StudentProfile.objects.get(user_id=made["user"]["id"])
+                self.assertEqual(made["user"]["traineeCode"], f"05{index}")
+                profile = TraineeProfile.objects.get(user_id=made["user"]["id"])
                 self.assertEqual(
-                    (profile.degree_level, profile.hard_skills, str(profile.professor_id)),
-                    ("MASTER", ["Java"], str(professor_id)),
+                    (profile.hard_skills, str(profile.promoter_tutor_id)),
+                    (["Java"], str(promoter_tutor_id)),
                 )
-                self.assertEqual(self.first_access(made)["role"], "STUDENT")
+                self.assertEqual(self.first_access(made)["role"], "TRAINEE")
 
     def test_passwords_are_different_and_the_list_shows_the_state(self):
-        first, second = self.create(person("a@unisa.it")), self.create(person("b@unisa.it"))
+        first, second = self.create(person("a@ente.test")), self.create(person("b@ente.test"))
         self.assertNotEqual(first["temporaryPassword"], second["temporaryPassword"])
-        listed = self.ok(self.admin, "GET", "/api/users?q=a@unisa.it")["items"][0]
+        listed = self.ok(self.admin, "GET", "/api/users?q=a@ente.test")["items"][0]
         self.assertEqual(
             (listed["mustChangePassword"], listed["temporaryPasswordExpiresAt"]),
             (True, first["expiresAt"]),
@@ -129,121 +132,129 @@ class NewUserTests(CreationTestCase):
 
     def test_the_role_decides_the_fields(self):
         for body, field in (
-            (person(role="COMPANY"), "role"),
+            (person(role="HOST_TUTOR"), "role"),
             (person(role="ROOT"), "role"),
-            ({"email": "new@unisa.it", "firstName": "a", "lastName": "b"}, "role"),
-            (person(studentNumber="1"), "studentNumber"),
+            ({"email": "new@ente.test", "firstName": "a", "lastName": "b"}, "role"),
+            (person(traineeCode="1"), "traineeCode"),
             (person(password=NEW_PASSWORD), "password"),
             (person(status="DISABLED"), "status"),
             (person(firstName=" "), "firstName"),
             (person(lastName="x" * 101), "lastName"),
             (person("not an email"), "email"),
-            (student("new@unisa.it"), "email"),
-            (student("new@studenti.unisa.it.example.com"), "email"),
-            (student("new@sub.studenti.unisa.it"), "email"),
-            (student(studentNumber="x" * 21), "studentNumber"),
-            (student(studentNumber=" "), "studentNumber"),
-            (student(degreeLevel="PHD"), "degreeLevel"),
-            (student(professorId="x"), "professorId"),
+            (trainee(traineeCode="x" * 21), "traineeCode"),
+            (trainee(degreeLevel="BACHELOR"), "degreeLevel"),
+            (trainee(promoterTutorId="x"), "promoterTutorId"),
         ):
             with self.subTest(body=body):
                 self.assert_nothing_created(body, 422, "VALIDATION_ERROR", field)
-        without_number = student()
-        del without_number["studentNumber"]
-        self.assert_nothing_created(without_number, 422, "VALIDATION_ERROR", "studentNumber")
 
     def test_the_limits_of_the_skills(self):
-        self.assert_nothing_created(student(hardSkills=["x" * 51]), 422, "SKILL_TOO_LONG")
+        self.assert_nothing_created(trainee(hardSkills=["x" * 51]), 422, "SKILL_TOO_LONG")
         many = [str(i) for i in range(31)]
-        self.assert_nothing_created(student(softSkills=many), 422, "TOO_MANY_SKILLS")
+        self.assert_nothing_created(trainee(softSkills=many), 422, "TOO_MANY_SKILLS")
 
-    def test_only_an_active_professor_can_follow(self):
-        off = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
-        other = make_student("s@studenti.unisa.it", "1")
-        for professor_id in (off.id, other.id, self.admin.id, uuid4()):
-            with self.subTest(professor=professor_id):
-                body = student(professorId=str(professor_id))
-                self.assert_nothing_created(body, 422, "VALIDATION_ERROR", "professorId")
+    def test_only_an_active_promoter_tutor_can_follow(self):
+        off = make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
+        other = make_trainee("s@studenti.ente.test", "1")
+        for promoter_tutor_id in (off.id, other.id, self.admin.id, uuid4()):
+            with self.subTest(promoter_tutor=promoter_tutor_id):
+                body = trainee(promoterTutorId=str(promoter_tutor_id))
+                self.assert_nothing_created(body, 422, "VALIDATION_ERROR", "promoterTutorId")
 
-    def test_email_and_student_number_already_used(self):
-        self.create(student())
+    def test_email_and_trainee_code_already_used(self):
+        self.create(trainee())
         for body, code, field in (
-            (person("ADMIN@unisa.it"), "EMAIL_ALREADY_USED", "email"),
-            (student("NEW@studenti.unisa.it", studentNumber="2"), "EMAIL_ALREADY_USED", "email"),
-            (student("other@studenti.unisa.it"), "STUDENT_NUMBER_TAKEN", "studentNumber"),
+            (person("ADMIN@ente.test"), "EMAIL_ALREADY_USED", "email"),
+            (trainee("NEW@studenti.ente.test", traineeCode="2"), "EMAIL_ALREADY_USED", "email"),
+            (trainee("other@studenti.ente.test"), "TRAINEE_CODE_TAKEN", "traineeCode"),
         ):
             with self.subTest(code=code, body=body["email"]):
                 self.assert_nothing_created(body, 409, code, field)
 
     def test_taken_meanwhile(self):
-        self.create(student())
+        self.create(trainee())
         with mock.patch.object(admin_services, "_number_taken", return_value=False):
             self.assert_nothing_created(
-                student("other@studenti.unisa.it"), 409, "STUDENT_NUMBER_TAKEN", "studentNumber"
+                trainee("other@studenti.ente.test"), 409, "TRAINEE_CODE_TAKEN", "traineeCode"
             )
         with mock.patch.object(User.objects, "create_user", side_effect=IntegrityError):
-            self.assert_nothing_created(person("race@unisa.it"), 409, "EMAIL_ALREADY_USED", "email")
+            self.assert_nothing_created(
+                person("race@ente.test"), 409, "EMAIL_ALREADY_USED", "email"
+            )
 
     def test_a_failure_at_the_last_step_leaves_no_half_user(self):
         before = self.counts()
         with (
             mock.patch(
-                "tirocinio.services.common.temporary_passwords.issue", side_effect=RuntimeError
+                "tirocinio_smart.services.common.temporary_passwords.issue",
+                side_effect=RuntimeError,
             ),
             self.assertLogs("api.main", "ERROR"),
         ):
-            self.create(student(), 500)
-            self.create(company_body(), 500, "/api/companies")
+            self.create(trainee(), 500)
+            self.create(host_organization_body(), 500, "/api/host-organizations")
         self.assertEqual(self.counts(), before)
 
     def test_only_the_administrator(self):
-        professor = make_user("prof@unisa.it", Role.PROFESSOR)
-        self.refused(professor, "POST", "/api/users", 403, "FORBIDDEN", person())
+        promoter_tutor = make_user("prof@ente.test", Role.PROMOTER_TUTOR)
+        self.refused(promoter_tutor, "POST", "/api/users", 403, "FORBIDDEN", person())
         self.assert_problem(self.call(None, "POST", "/api/users", person()), 401, "UNAUTHENTICATED")
 
 
-class NewCompanyTests(CreationTestCase):
-    def test_company_and_delegate(self):
-        made = self.create(company_body(city="  ", website=None), path="/api/companies")
-        company = made["company"]
+class NewHostOrganizationTests(CreationTestCase):
+    def test_host_organization_and_host_tutor(self):
+        made = self.create(
+            host_organization_body(city="  ", website=None), path="/api/host-organizations"
+        )
+        host_organization = made["hostOrganization"]
         self.assertEqual(
-            (company["vatNumber"], company["agreementStatus"], company["city"], company["website"]),
+            (
+                host_organization["vatNumber"],
+                host_organization["agreementStatus"],
+                host_organization["city"],
+                host_organization["website"],
+            ),
             ("IT123", "ACTIVE", None, None),
         )
-        delegate = company["delegate"]
+        tutors = f"/api/host-organizations/{host_organization['id']}/tutors"
+        (host_tutor,) = self.ok(self.admin, "GET", tutors)
         self.assertEqual(
-            (delegate["role"], delegate["status"], delegate["mustChangePassword"]),
-            ("COMPANY", "ACTIVE", True),
+            (host_tutor["role"], host_tutor["status"], host_tutor["mustChangePassword"]),
+            ("HOST_TUTOR", "ACTIVE", True),
         )
-        self.assertEqual(delegate["companyId"], company["id"])
-        signed_in = self.first_access(made | {"user": delegate})
-        self.assertEqual(signed_in["companyId"], company["id"])
+        self.assertEqual(host_tutor["hostOrganizationId"], host_organization["id"])
+        signed_in = self.first_access(made | {"user": host_tutor})
+        self.assertEqual(signed_in["hostOrganizationId"], host_organization["id"])
 
     def test_duplicates_create_nothing(self):
-        self.create(company_body(), path="/api/companies")
+        self.create(host_organization_body(), path="/api/host-organizations")
         for body, code, field in (
-            (company_body("x@acme.test", " IT1 23 "), "VAT_NUMBER_ALREADY_USED", "vatNumber"),
-            (company_body("BOSS@acme.test", "IT999"), "EMAIL_ALREADY_USED", "email"),
-            (company_body("Admin@unisa.it", "IT998"), "EMAIL_ALREADY_USED", "email"),
+            (
+                host_organization_body("x@acme.test", " IT1 23 "),
+                "VAT_NUMBER_ALREADY_USED",
+                "vatNumber",
+            ),
+            (host_organization_body("BOSS@acme.test", "IT999"), "EMAIL_ALREADY_USED", "email"),
+            (host_organization_body("Admin@ente.test", "IT998"), "EMAIL_ALREADY_USED", "email"),
         ):
             with self.subTest(code=code):
-                self.assert_nothing_created(body, 409, code, field, path="/api/companies")
+                self.assert_nothing_created(body, 409, code, field, path="/api/host-organizations")
 
     def test_website_and_extra_fields(self):
         for body, field in (
-            (company_body(website="javascript:alert(1)"), "website"),
-            (company_body(website="ftp://a.test"), "website"),
-            (company_body(agreementStatus="INACTIVE"), "agreementStatus"),
+            (host_organization_body(website="javascript:alert(1)"), "website"),
+            (host_organization_body(website="ftp://a.test"), "website"),
+            (host_organization_body(agreementStatus="INACTIVE"), "agreementStatus"),
         ):
             with self.subTest(body=body):
                 self.assert_nothing_created(
-                    body, 422, "VALIDATION_ERROR", field, path="/api/companies"
+                    body, 422, "VALIDATION_ERROR", field, path="/api/host-organizations"
                 )
 
 
 class DeactivationTests(WorldTestCase):
     def deactivate(self, user, replacement=None, status=200):
-        body = {"replacementProfessorId": str(replacement.id)} if replacement else {}
+        body = {"replacementPromoterTutorId": str(replacement.id)} if replacement else {}
         return self.ok(self.admin, "POST", f"/api/users/{user.id}/deactivate", body, status)
 
     def reactivate(self, user, status=200):
@@ -252,104 +263,113 @@ class DeactivationTests(WorldTestCase):
     def test_only_who_may_be_deactivated(self):
         for user, code in (
             (self.admin, "CANNOT_DEACTIVATE_SELF"),
-            (self.student, "STUDENT_MUST_BE_ERASED"),
-            (self.delegate, "DELEGATE_CANNOT_BE_DEACTIVATED"),
+            (self.trainee, "TRAINEE_MUST_BE_ERASED"),
         ):
             with self.subTest(code=code):
                 self.assertEqual(self.deactivate(user, status=409)["code"], code)
         self.assertEqual(User.objects.filter(status="DISABLED").count(), 0)
 
-    def test_a_replacement_is_needed_and_must_be_another_active_professor(self):
+    def test_a_replacement_is_needed_and_must_be_another_active_promoter_tutor(self):
         self.assertEqual(
-            self.deactivate(self.professor, status=409)["code"], "REPLACEMENT_PROFESSOR_REQUIRED"
+            self.deactivate(self.promoter_tutor, status=409)["code"],
+            "REPLACEMENT_PROMOTER_TUTOR_REQUIRED",
         )
-        off = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
-        for bad in (self.professor, self.admin, off, self.student):
+        off = make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
+        for bad in (self.promoter_tutor, self.admin, off, self.trainee):
             with self.subTest(replacement=bad.email):
-                body = self.deactivate(self.professor, bad, 422)
-                self.assertEqual(body["errors"][0]["field"], "replacementProfessorId")
-        self.professor.refresh_from_db()
-        self.assertEqual(self.professor.status, "ACTIVE")
+                body = self.deactivate(self.promoter_tutor, bad, 422)
+                self.assertEqual(body["errors"][0]["field"], "replacementPromoterTutorId")
+        self.promoter_tutor.refresh_from_db()
+        self.assertEqual(self.promoter_tutor.status, "ACTIVE")
 
-    def test_students_and_open_internships_pass_to_the_replacement(self):
-        third = make_student("s3@studenti.unisa.it", "0512100003", self.professor)
-        fourth = make_student("s4@studenti.unisa.it", "0512100004", self.professor)
-        waiting = self.internship("PENDING_PROFESSOR")
+    def test_trainees_and_open_internships_pass_to_the_replacement(self):
+        third = make_trainee("s3@studenti.ente.test", "0512100003", self.promoter_tutor)
+        fourth = make_trainee("s4@studenti.ente.test", "0512100004", self.promoter_tutor)
+        waiting = self.internship("PENDING_HOST")
         running = self.internship("ACTIVE", third)
         done = self.internship("COMPLETED", fourth)
         entry = make_entry(running)
-        Feedback.objects.create(internship=running, author=self.delegate, text="ok")
-        Proposal.objects.create(student=self.student, professor=self.professor, offer=self.offer)
-        former = self.bearer(self.professor)
+        Feedback.objects.create(internship=running, author=self.host_tutor, text="ok")
+        Proposal.objects.create(
+            trainee=self.trainee, promoter_tutor=self.promoter_tutor, offer=self.offer
+        )
+        former = self.bearer(self.promoter_tutor)
 
-        made = self.deactivate(self.professor, self.other_professor)
+        made = self.deactivate(self.promoter_tutor, self.other_promoter_tutor)
         self.assertEqual(made["status"], "DISABLED")
 
         self.assertEqual(Browser().get("/api/me", former).status_code, 401)
-        self.assertEqual(Browser().sign_in(self.professor.email, PASSWORD).status_code, 401)
-        followed = StudentProfile.objects.filter(professor=self.other_professor).count()
+        self.assertEqual(Browser().sign_in(self.promoter_tutor.email, PASSWORD).status_code, 401)
+        followed = TraineeProfile.objects.filter(promoter_tutor=self.other_promoter_tutor).count()
         self.assertEqual(followed, 4)
-        for internship, professor in (
-            (waiting, self.other_professor),
-            (running, self.other_professor),
-            (done, self.professor),  # History stays.
+        for internship, promoter_tutor in (
+            (waiting, self.other_promoter_tutor),
+            (running, self.other_promoter_tutor),
+            (done, self.promoter_tutor),  # History stays.
         ):
             internship.refresh_from_db()
-            self.assertEqual(internship.professor_id, professor.pk, internship.status)
+            self.assertEqual(internship.promoter_tutor_id, promoter_tutor.pk, internship.status)
         for internship in (waiting, running, done):
-            self.ok(self.other_professor, "GET", f"/api/internships/{internship.id}")
+            self.ok(self.other_promoter_tutor, "GET", f"/api/internships/{internship.id}")
         register = f"/api/internships/{running.id}/register"
         self.assertEqual(
-            self.ok(self.other_professor, "GET", register)["entries"][0]["id"], str(entry.id)
+            self.ok(self.other_promoter_tutor, "GET", register)["entries"][0]["id"], str(entry.id)
         )
         feedback = f"/api/internships/{running.id}/feedback"
-        self.assertEqual(len(self.ok(self.other_professor, "GET", feedback)), 1)
+        self.assertEqual(len(self.ok(self.other_promoter_tutor, "GET", feedback)), 1)
         approve = f"/api/internships/{waiting.id}/approve"
-        self.ok(self.other_professor, "POST", approve)
+        self.ok(self.host_tutor, "POST", approve)
+        self.ok(self.other_promoter_tutor, "POST", approve)
 
-        # Again changes nothing, and reactivating does not give the students back.
-        self.deactivate(self.professor)
-        temporary = self.reactivate(self.professor)["temporaryPassword"]
-        body = {"email": self.professor.email, "temporaryPassword": temporary}
+        # Again changes nothing, and reactivating does not give the trainees back.
+        self.deactivate(self.promoter_tutor)
+        temporary = self.reactivate(self.promoter_tutor)["temporaryPassword"]
+        body = {"email": self.promoter_tutor.email, "temporaryPassword": temporary}
         body["newPassword"] = NEW_PASSWORD
         browser = Browser()
         response = browser.post("/api/auth/first-password", json.dumps(body))
         self.assertEqual(response.status_code, 200, response.content)
         tokens = self.exchange(*self.code_from_session(browser)).json()
-        self._bearers[self.professor.pk] = {"authorization": f"Bearer {tokens['access_token']}"}
-        self.assertEqual(self.ok(self.professor, "GET", "/api/students")["total"], 0)
+        self._bearers[self.promoter_tutor.pk] = {
+            "authorization": f"Bearer {tokens['access_token']}"
+        }
+        self.assertEqual(self.ok(self.promoter_tutor, "GET", "/api/trainees")["total"], 0)
         for internship in (waiting, running, done):
             path = f"/api/internships/{internship.id}"
-            self.refused(self.professor, "GET", path, 404, "NOT_FOUND")
-        # What the professor had sent stays visible to the professor.
-        self.assertEqual(len(self.ok(self.professor, "GET", "/api/proposals")), 1)
+            self.refused(self.promoter_tutor, "GET", path, 404, "NOT_FOUND")
+        # What the promoter_tutor had sent stays visible to the promoter_tutor.
+        self.assertEqual(len(self.ok(self.promoter_tutor, "GET", "/api/proposals")), 1)
 
     def test_all_or_nothing(self):
-        waiting = self.internship("PENDING_PROFESSOR")
+        waiting = self.internship("PENDING_HOST")
         with (
             mock.patch(
-                "tirocinio.services.common.accounts.sign_out_everywhere", side_effect=RuntimeError
+                "tirocinio_smart.services.common.accounts.sign_out_everywhere",
+                side_effect=RuntimeError,
             ),
             self.assertLogs("api.main", "ERROR"),
         ):
-            self.deactivate(self.professor, self.other_professor, 500)
+            self.deactivate(self.promoter_tutor, self.other_promoter_tutor, 500)
         waiting.refresh_from_db()
-        self.professor.refresh_from_db()
+        self.promoter_tutor.refresh_from_db()
         self.assertEqual(
-            (waiting.professor_id, self.professor.status), (self.professor.pk, "ACTIVE")
+            (waiting.promoter_tutor_id, self.promoter_tutor.status),
+            (self.promoter_tutor.pk, "ACTIVE"),
         )
-        self.assertEqual(StudentProfile.objects.filter(professor=self.professor).count(), 1)
+        self.assertEqual(
+            TraineeProfile.objects.filter(promoter_tutor=self.promoter_tutor).count(), 1
+        )
 
-    def test_without_students_no_replacement_and_administrators(self):
-        lonely = make_user("lonely@unisa.it", Role.PROFESSOR)
+    def test_without_trainees_no_replacement_and_administrators(self):
+        lonely = make_user("lonely@ente.test", Role.PROMOTER_TUTOR)
         self.assertEqual(self.deactivate(lonely)["status"], "DISABLED")
-        second = make_user("admin2@unisa.it", Role.ADMIN)
+        second = make_user("admin2@ente.test", Role.ADMIN)
         self.bearer(second)
         self.assertEqual(self.deactivate(second)["status"], "DISABLED")
         self.assertEqual(self.call(second, "GET", "/api/users").status_code, 401)
 
     def test_reactivation_of_the_active_is_refused(self):
-        self.assertEqual(self.reactivate(self.professor, 409)["code"], "USER_NOT_DEACTIVATED")
+        self.assertEqual(self.reactivate(self.promoter_tutor, 409)["code"], "USER_NOT_DEACTIVATED")
 
 
 class ErasureTests(WorldTestCase):
@@ -357,18 +377,20 @@ class ErasureTests(WorldTestCase):
         super().setUp()
         self.past = self.internship("COMPLETED")
         make_entry(self.past)
-        Feedback.objects.create(internship=self.past, author=self.delegate, text="ok")
-        Notification.objects.create(user=self.student, type="HOURS_REACHED", internship=self.past)
-        self.internship("PENDING_PROFESSOR")
-        Proposal.objects.create(student=self.student, professor=self.professor, offer=self.offer)
-        self.theirs = self.internship("COMPLETED", self.other_student, self.other_professor)
+        Feedback.objects.create(internship=self.past, author=self.host_tutor, text="ok")
+        Notification.objects.create(user=self.trainee, type="HOURS_REACHED", internship=self.past)
+        self.internship("PENDING_HOST")
+        Proposal.objects.create(
+            trainee=self.trainee, promoter_tutor=self.promoter_tutor, offer=self.offer
+        )
+        self.theirs = self.internship("COMPLETED", self.other_trainee, self.other_promoter_tutor)
         make_entry(self.theirs)
         self.browser = Browser()
-        self.tokens = self.tokens_for(self.student, self.browser)
-        self.path = f"/api/users/{self.student.id}/erase"
+        self.tokens = self.tokens_for(self.trainee, self.browser)
+        self.path = f"/api/users/{self.trainee.id}/erase"
 
     def erase(self, email=None, status=204):
-        body = {"confirmEmail": email or self.student.email}
+        body = {"confirmEmail": email or self.trainee.email}
         return self.ok(self.admin, "POST", self.path, body, status)
 
     def counts(self):
@@ -376,7 +398,7 @@ class ErasureTests(WorldTestCase):
             model.objects.count()
             for model in (
                 User,
-                StudentProfile,
+                TraineeProfile,
                 Internship,
                 RegisterEntry,
                 Feedback,
@@ -385,60 +407,60 @@ class ErasureTests(WorldTestCase):
             )
         )
 
-    def test_nothing_about_the_student_is_left(self):
+    def test_nothing_about_the_trainee_is_left(self):
         users = User.objects.count()
-        with self.assertLogs("tirocinio.services.admin", "WARNING") as logs:
-            self.erase(" S1@Studenti.Unisa.IT ")
+        with self.assertLogs("tirocinio_smart.services.admin", "WARNING") as logs:
+            self.erase(" S1@Studenti.Ente.Test ")
         self.assertNotIn("s1@", "".join(logs.output).lower())
         self.assertEqual(self.counts(), (users - 1, 1, 1, 1, 0, 0, 0))
         self.assertTrue(Internship.objects.filter(pk=self.theirs.pk).exists())
-        self.assertFalse(LoginSession.objects.filter(user_id=self.student.id).exists())
+        self.assertFalse(LoginSession.objects.filter(user_id=self.trainee.id).exists())
         self.assertEqual(self.get_me(self.tokens["access_token"]).status_code, 401)
         self.assertEqual(self.refresh(self.tokens["refresh_token"]).status_code, 400)
-        self.assertEqual(Browser().sign_in(self.student.email, PASSWORD).status_code, 401)
-        self.assertEqual(self.ok(self.professor, "GET", "/api/students")["total"], 0)
+        self.assertEqual(Browser().sign_in(self.trainee.email, PASSWORD).status_code, 401)
+        self.assertEqual(self.ok(self.promoter_tutor, "GET", "/api/trainees")["total"], 0)
         self.refused(
             self.admin,
             "POST",
             self.path,
             404,
             "NOT_FOUND",
-            {"confirmEmail": self.student.email},
+            {"confirmEmail": self.trainee.email},
         )
-        make_student(self.student.email, "0512100001")  # Email and number are free again.
+        make_trainee(self.trainee.email, "0512100001")  # Email and number are free again.
 
     def test_no_trace_in_the_database_nor_in_the_logs(self):
-        student = make_student(
-            "zelinda.q@studenti.unisa.it",
+        trainee = make_trainee(
+            "zelinda.q@studenti.ente.test",
             "0777123456",
-            self.professor,
+            self.promoter_tutor,
             first_name="Zelinda",
             last_name="Quarantotto",
         )
-        base = f"/api/users/{student.id}"
-        self.ok(self.admin, "PUT", base + "/student-number", {"studentNumber": "0777999999"})
-        running = self.internship("ACTIVE", student)
+        base = f"/api/users/{trainee.id}"
+        self.ok(self.admin, "PUT", base + "/trainee-code", {"traineeCode": "0777999999"})
+        running = self.internship("ACTIVE", trainee)
         make_entry(running)
         self.ok(self.admin, "POST", f"/api/internships/{running.id}/interrupt", {"reason": "x"})
-        self.tokens_for(student, Browser())
+        self.tokens_for(trainee, Browser())
         self.ok(self.admin, "POST", base + "/temporary-password")  # Leaves a notification.
-        Browser().sign_in(student.email, "wrong")
+        Browser().sign_in(trainee.email, "wrong")
         traces = (
             "zelinda",
             "quarantotto",
-            student.email,
+            trainee.email,
             "0777999999",
-            str(student.id),
-            student.id.hex,
+            str(trainee.id),
+            trainee.id.hex,
             str(running.id),
             running.id.hex,
         )
         before = str(database_rows()).lower()
-        for trace in ("zelinda", student.email, "0777999999", student.id.hex, running.id.hex):
+        for trace in ("zelinda", trainee.email, "0777999999", trainee.id.hex, running.id.hex):
             self.assertIn(trace, before)  # The control: the search does find them.
 
         with self.assertLogs(level="DEBUG") as logs:
-            self.ok(self.admin, "POST", base + "/erase", {"confirmEmail": student.email}, 204)
+            self.ok(self.admin, "POST", base + "/erase", {"confirmEmail": trainee.email}, 204)
 
         rows = [(table, row.lower()) for table, row in database_rows()]
         for trace in (*traces, "0777123456"):
@@ -449,7 +471,7 @@ class ErasureTests(WorldTestCase):
     def test_all_or_nothing(self):
         before = self.counts()
         with (
-            mock.patch("tirocinio.models.User.delete", side_effect=RuntimeError),
+            mock.patch("tirocinio_smart.models.User.delete", side_effect=RuntimeError),
             self.assertLogs("api.main", "ERROR"),
         ):
             self.erase(status=500)
@@ -458,17 +480,17 @@ class ErasureTests(WorldTestCase):
 
     def test_refused(self):
         before = self.counts()
-        self.assertEqual(self.erase("s2@studenti.unisa.it", 422)["code"], "CONFIRMATION_MISMATCH")
+        self.assertEqual(self.erase("s2@studenti.ente.test", 422)["code"], "CONFIRMATION_MISMATCH")
         self.refused(
             self.admin,
             "POST",
-            f"/api/users/{self.professor.id}/erase",
+            f"/api/users/{self.promoter_tutor.id}/erase",
             409,
-            "NOT_A_STUDENT",
-            {"confirmEmail": self.professor.email},
+            "NOT_A_TRAINEE",
+            {"confirmEmail": self.promoter_tutor.email},
         )
         Internship.objects.filter(pk=self.past.pk).update(status="ACTIVE")
-        self.assertEqual(self.erase(status=409)["code"], "STUDENT_HAS_ACTIVE_INTERNSHIP")
+        self.assertEqual(self.erase(status=409)["code"], "TRAINEE_HAS_ACTIVE_INTERNSHIP")
         self.assertEqual(self.counts(), before)
 
 
@@ -476,7 +498,7 @@ class UndoneActionTests(WorldTestCase):
     """A step that fails after the password has changed leaves everything as it was."""
 
     def state(self):
-        models = (User, Company, StudentProfile, Internship, Notification)
+        models = (User, HostOrganization, TraineeProfile, Internship, Notification)
         return [list(model.objects.order_by("pk").values()) for model in models]
 
     def assert_undone(self, method, path, body=None, target="managed_users"):
@@ -491,62 +513,67 @@ class UndoneActionTests(WorldTestCase):
 
     def test_creations(self):
         self.assert_undone("POST", "/api/users", person())
-        self.assert_undone("POST", "/api/users", student())
+        self.assert_undone("POST", "/api/users", trainee())
         with (
-            mock.patch.object(Company.objects, "create", side_effect=RuntimeError),
+            mock.patch.object(HostOrganization.objects, "create", side_effect=RuntimeError),
             self.assertLogs("api.main", "ERROR"),
         ):
             before = self.state()
-            self.ok(self.admin, "POST", "/api/companies", company_body(), 500)
+            self.ok(self.admin, "POST", "/api/host-organizations", host_organization_body(), 500)
         self.assertEqual(self.state(), before)
 
     def test_a_new_temporary_password_and_a_reactivation(self):
-        tokens = self.tokens_for(self.professor, Browser())
-        self.assert_undone("POST", f"/api/users/{self.professor.id}/temporary-password")
+        tokens = self.tokens_for(self.promoter_tutor, Browser())
+        self.assert_undone("POST", f"/api/users/{self.promoter_tutor.id}/temporary-password")
         self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
-        self.assertEqual(Browser().sign_in(self.professor.email, PASSWORD).status_code, 200)
-        off = make_user("off@unisa.it", Role.PROFESSOR, status="DISABLED")
+        self.assertEqual(Browser().sign_in(self.promoter_tutor.email, PASSWORD).status_code, 200)
+        off = make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
         self.assert_undone("POST", f"/api/users/{off.id}/reactivate")
 
-    def test_a_deactivation_and_a_new_delegate(self):
+    def test_a_deactivation_and_a_new_host_tutor(self):
         self.internship("ACTIVE")
-        body = {"replacementProfessorId": str(self.other_professor.id)}
-        self.assert_undone("POST", f"/api/users/{self.professor.id}/deactivate", body)
-        delegate = company_body()["delegate"]
-        path = f"/api/companies/{self.company.id}/delegate"
-        self.assert_undone("PUT", path, delegate, "companies")
+        body = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
+        self.assert_undone("POST", f"/api/users/{self.promoter_tutor.id}/deactivate", body)
+        path = f"/api/host-organizations/{self.host_organization.id}/tutors"
+        self.assert_undone("POST", path, host_organization_body()["tutor"])
+        colleague = make_user(
+            "collega@acme.test", Role.HOST_TUTOR, host_organization=self.host_organization
+        )
+        body = {"replacementHostTutorId": str(colleague.id)}
+        self.assert_undone("POST", f"/api/users/{self.host_tutor.id}/deactivate", body)
 
 
-class StudentNumberAndListTests(WorldTestCase):
+class TraineeNumberAndListTests(WorldTestCase):
     def test_correction(self):
-        path = f"/api/users/{self.student.id}/student-number"
-        made = self.ok(self.admin, "PUT", path, {"studentNumber": " 0599 "})
-        self.assertEqual(made["studentNumber"], "0599")
-        self.ok(self.admin, "PUT", path, {"studentNumber": "0599"})
+        path = f"/api/users/{self.trainee.id}/trainee-code"
+        made = self.ok(self.admin, "PUT", path, {"traineeCode": " 0599 "})
+        self.assertEqual(made["traineeCode"], "0599")
+        self.ok(self.admin, "PUT", path, {"traineeCode": "0599"})
         self.refused(
             self.admin,
             "PUT",
             path,
             409,
-            "STUDENT_NUMBER_TAKEN",
-            {"studentNumber": "0512100002"},
-            field="studentNumber",
+            "TRAINEE_CODE_TAKEN",
+            {"traineeCode": "0512100002"},
+            field="traineeCode",
         )
-        for value in ("", "x" * 21):
-            self.refused(self.admin, "PUT", path, 422, "VALIDATION_ERROR", {"studentNumber": value})
-        other = f"/api/users/{self.professor.id}/student-number"
-        self.refused(self.admin, "PUT", other, 404, "NOT_FOUND", {"studentNumber": "1"})
+        for value in ("x" * 21, 5):
+            self.refused(self.admin, "PUT", path, 422, "VALIDATION_ERROR", {"traineeCode": value})
+        other = f"/api/users/{self.promoter_tutor.id}/trainee-code"
+        self.refused(self.admin, "PUT", other, 404, "NOT_FOUND", {"traineeCode": "1"})
 
     def test_the_list_of_users(self):
-        found = self.ok(self.admin, "GET", "/api/users?role=STUDENT")
+        found = self.ok(self.admin, "GET", "/api/users?role=TRAINEE")
         self.assertEqual(found["total"], 2)
-        self.assertEqual({u["studentNumber"] for u in found["items"]}, {"0512100001", "0512100002"})
+        self.assertEqual({u["traineeCode"] for u in found["items"]}, {"0512100001", "0512100002"})
         self.assertNotIn("password", found["items"][0])
         by_email = self.ok(self.admin, "GET", "/api/users?q=PROF2")
-        self.assertEqual([u["email"] for u in by_email["items"]], ["prof2@unisa.it"])
+        self.assertEqual([u["email"] for u in by_email["items"]], ["prof2@ente.test"])
         ordered = self.ok(self.admin, "GET", "/api/users?sort=email,desc&size=2&page=0")
         self.assertEqual(
-            [u["email"] for u in ordered["items"]], ["s2@studenti.unisa.it", "s1@studenti.unisa.it"]
+            [u["email"] for u in ordered["items"]],
+            ["s2@studenti.ente.test", "s1@studenti.ente.test"],
         )
 
 

@@ -13,7 +13,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 from tests.browser import Browser
-from tirocinio.models import Company, Role, User
+from tirocinio_smart.models import HostOrganization, Role, User
 
 CLIENT_ID = "tirocinio-smart-fe"
 REDIRECT_URI = "https://app.example.test/auth/callback"
@@ -21,15 +21,23 @@ PASSWORD = secrets.token_urlsafe(16)
 FORM = "application/x-www-form-urlencoded"
 
 
-def make_user(email="mario.rossi@studenti.unisa.it", role=Role.STUDENT, **fields):
+def make_user(email="mario.rossi@studenti.ente.test", role=Role.TRAINEE, **fields):
     fields.setdefault("status", User.Status.ACTIVE)
     fields.setdefault("first_name", "Mario")
     fields.setdefault("last_name", "Rossi")
     return User.objects.create_user(email, PASSWORD, role=role, **fields)
 
 
-def make_company(delegate, vat_number="01234567890"):
-    return Company.objects.create(name="Acme", vat_number=vat_number, delegate=delegate)
+def make_host_organization(
+    email="hr@acme.test", vat_number="01234567890", name="Acme", **tutor_fields
+):
+    """An organization and its first tutor, who is its `host_tutor` attribute in the tests. The
+    organization comes first: a host tutor cannot exist without one."""
+    organization = HostOrganization.objects.create(name=name, vat_number=vat_number)
+    organization.host_tutor = make_user(
+        email, Role.HOST_TUTOR, host_organization=organization, **tutor_fields
+    )
+    return organization
 
 
 def pkce_pair():

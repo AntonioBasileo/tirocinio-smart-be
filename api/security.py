@@ -4,7 +4,7 @@ Every endpoint takes exactly one of `permit_all`, `authenticated` and `roles_all
 *below* the decorator of its route:
 
     @router.post("/proposals")
-    @roles_allowed(Role.PROFESSOR)
+    @roles_allowed(Role.PROMOTER_TUTOR)
     def propose(...): ...
 
 The route reads the declaration when it is created, so one written above the route decorator, or
@@ -21,7 +21,7 @@ from fastapi.routing import APIRoute, RouteContext, iter_route_contexts
 from starlette._utils import get_route_path
 from starlette.types import Receive, Scope, Send
 
-from tirocinio.models import Role
+from tirocinio_smart.models import Role
 
 _ATTRIBUTE = "__access__"
 # Key of the request state: the route AuthMiddleware found, whose access it has checked.

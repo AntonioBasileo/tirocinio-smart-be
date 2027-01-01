@@ -1,7 +1,7 @@
 """The access log of uvicorn without ids nor query strings.
 
-A log cannot be cleaned, and nothing about an erased student may be left, while paths hold their id
-and searches their names, emails or student numbers.
+A log cannot be cleaned, and nothing about an erased trainee may be left, while paths hold their id
+and searches their names, emails or trainee codes.
 """
 
 import logging

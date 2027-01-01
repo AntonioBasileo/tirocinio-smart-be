@@ -20,7 +20,7 @@ HTTP_ERRORS = {
 }
 
 
-# Status and detail of the broken domain rules (tirocinio.rules.RuleViolation).
+# Status and detail of the broken domain rules (tirocinio_smart.rules.RuleViolation).
 RULE_ERRORS = {
     "SKILL_TOO_LONG": (422, "Ogni skill può avere al massimo 50 caratteri"),
     "TOO_MANY_SKILLS": (422, "Puoi indicare al massimo 30 skill per tipo"),
@@ -28,8 +28,8 @@ RULE_ERRORS = {
     "ENTRY_IN_FUTURE": (422, "Non puoi registrare giornate future"),
     "ENTRY_BEFORE_START": (422, "Non puoi registrare giornate precedenti l'inizio del tirocinio"),
     "WRONG_PASSWORD": (422, "La password attuale non è corretta"),
-    "COMPANY_REQUIRED": (422, "Scegli l'azienda"),
-    "CONFIRMATION_MISMATCH": (422, "L'email di conferma non è quella dello studente"),
+    "HOST_TUTOR_REQUIRED": (422, "Scegli il tutor ospitante"),
+    "CONFIRMATION_MISMATCH": (422, "L'email di conferma non è quella del tirocinante"),
     "VALIDATION_ERROR": (422, "Dati non validi"),
     "PASSWORD_CHANGE_REQUIRED": (403, "Prima di continuare scegli una nuova password"),
     "TEMPORARY_PASSWORD_EXPIRED": (
@@ -47,26 +47,27 @@ RULE_ERRORS = {
     "INTERNSHIP_NOT_ACTIVE": (409, "Il tirocinio non è attivo"),
     "INTERNSHIP_STATE_INVALID": (409, "La richiesta è cambiata nel frattempo"),
     "INTERNSHIP_ALREADY_OPEN": (409, "Hai già un tirocinio in corso o in attesa"),
-    "PROFESSOR_REQUIRED": (409, "Prima scegli il professore nel tuo profilo"),
-    "PROFESSOR_LOCKED": (409, "Non puoi cambiare professore con un tirocinio aperto"),
+    "PROMOTER_TUTOR_REQUIRED": (409, "Prima scegli il tutor promotore nel tuo profilo"),
+    "PROMOTER_TUTOR_LOCKED": (409, "Non puoi cambiare tutor promotore con un tirocinio aperto"),
     "OFFER_NOT_AVAILABLE": (409, "L'offerta non è più disponibile"),
-    "DEGREE_LEVEL_MISMATCH": (409, "L'offerta è riservata a un altro livello di laurea"),
-    "AGREEMENT_INACTIVE": (409, "La convenzione con l'azienda è disattivata"),
+    "AGREEMENT_INACTIVE": (409, "La convenzione con il soggetto ospitante è disattivata"),
     "EMAIL_ALREADY_USED": (409, "Esiste già un utente con questa email"),
-    "VAT_NUMBER_ALREADY_USED": (409, "Esiste già un'azienda con questa partita IVA"),
-    "STUDENT_NUMBER_TAKEN": (409, "La matricola è già in uso"),
+    "VAT_NUMBER_ALREADY_USED": (409, "Esiste già un soggetto ospitante con questa partita IVA"),
+    "TRAINEE_CODE_TAKEN": (409, "Il codice identificativo è già in uso"),
     "USER_DEACTIVATED": (409, "L'utente è disattivato"),
     "USER_NOT_DEACTIVATED": (409, "L'utente non è disattivato"),
     "CANNOT_DEACTIVATE_SELF": (409, "Non puoi disattivare il tuo account"),
-    "DELEGATE_CANNOT_BE_DEACTIVATED": (
-        409,
-        "Il delegato in carica non si disattiva: sostituiscilo",
-    ),
-    "DELEGATE_REPLACED": (409, "Il delegato dell'azienda è stato sostituito"),
-    "STUDENT_MUST_BE_ERASED": (409, "Uno studente si elimina, non si disattiva"),
-    "NOT_A_STUDENT": (409, "L'utente non è uno studente"),
-    "STUDENT_HAS_ACTIVE_INTERNSHIP": (409, "Lo studente ha un tirocinio in corso"),
-    "REPLACEMENT_PROFESSOR_REQUIRED": (409, "Scegli il professore che subentra"),
+    "TRAINEE_CODE_REQUIRED": (422, "Il codice identificativo è obbligatorio"),
+    "ENTRY_DAILY_LIMIT_EXCEEDED": (422, "Puoi registrare al massimo {limit} ore al giorno"),
+    "ENTRY_ON_WEEKEND": (422, "Non puoi registrare giornate di sabato o di domenica"),
+    "ENTRY_DEADLINE_EXPIRED": (422, "Termine di inserimento superato (giorni concessi: {limit})"),
+    "FEATURE_DISABLED": (403, "Funzione non attiva"),
+    "SETTINGS_CHANGED": (409, "Le impostazioni sono state cambiate: ricaricale"),
+    "TRAINEE_MUST_BE_ERASED": (409, "Un tirocinante si elimina, non si disattiva"),
+    "NOT_A_TRAINEE": (409, "L'utente non è un tirocinante"),
+    "TRAINEE_HAS_ACTIVE_INTERNSHIP": (409, "Il tirocinante ha un tirocinio in corso"),
+    "REPLACEMENT_HOST_TUTOR_REQUIRED": (409, "Scegli il tutor ospitante che subentra"),
+    "REPLACEMENT_PROMOTER_TUTOR_REQUIRED": (409, "Scegli il tutor promotore che subentra"),
 }
 
 
@@ -87,8 +88,11 @@ def problem(
     detail: str,
     errors: list[dict[str, str]] | None = None,
     headers: dict[str, str] | None = None,
+    limit: int | None = None,
 ) -> JSONResponse:
     body: dict[str, object] = {"status": status, "code": code, "detail": detail}
+    if limit is not None:
+        body["limit"] = limit
     if errors:
         body["errors"] = errors
     return JSONResponse(
