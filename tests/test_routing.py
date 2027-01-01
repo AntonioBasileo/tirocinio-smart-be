@@ -1,7 +1,10 @@
-"""The endpoints are split by role: each in its file, and a new one is born with the role."""
+"""The endpoints are split by role, each in its file, and each one declares who may call it."""
+
+from django.core.exceptions import ImproperlyConfigured
 
 from api.main import create_app
 from api.routes import ROUTERS, admin, common, company, professor, student
+from api.security import roles_allowed
 from tests.browser import Browser
 from tests.test_access import MATRIX, A, C, P, S
 from tests.test_api import EXPECTED_PUBLIC
@@ -31,12 +34,24 @@ class PlacementTests(WorldTestCase):
 
 
 class NewEndpointTests(WorldTestCase):
+    def test_a_new_endpoint_without_a_role_keeps_the_application_down(self):
+        for role, module in BY_ROLE.items():
+            before = len(module.router.routes)
+            path = f"/new-of-{role.lower()}"
+            module.router.add_api_route(path, lambda: None, methods=["GET"])
+            try:
+                with self.subTest(role=role), self.assertRaises(ImproperlyConfigured):
+                    create_app()
+            finally:
+                del module.router.routes[before:]
+
     def test_a_new_endpoint_of_a_role_router_is_protected_and_checks_the_role(self):
         users = {S: self.student, P: self.professor, C: self.delegate, A: self.admin}
         for role, module in BY_ROLE.items():
             path = f"/new-of-{role.lower()}"
             before = len(module.router.routes)
-            module.router.add_api_route(path, lambda: {"ok": True}, methods=["GET"])
+            endpoint = roles_allowed(role)(lambda: {"ok": True})
+            module.router.add_api_route(path, endpoint, methods=["GET"])
             try:
                 app = create_app()
                 with self.subTest(role=role, caller=None):

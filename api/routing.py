@@ -1,15 +1,14 @@
-"""What every router shares: protection, roles and common parameters."""
+"""What every router shares: the route classes and common parameters."""
 
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.security import OAuth2AuthorizationCodeBearer
 
 from api.auth import AUTHORIZE_PATH, TOKEN_PATH, with_connection
 from api.errors import ApiError
-from tirocinio import models
+from api.security import SecuredRoute
 from tirocinio.rules import RuleViolation
 from tirocinio.services.common import lookups as lookups_services
 
@@ -17,7 +16,7 @@ from tirocinio.services.common import lookups as lookups_services
 REGISTER = "/internships/{internship_id}/register"
 
 
-class DatabaseRoute(APIRoute):
+class DatabaseRoute(SecuredRoute):
     """The endpoints must not be `async`: the ORM blocks, so they run in a thread."""
 
     def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
@@ -32,21 +31,10 @@ with_token = Depends(
 )
 
 
-def protected_router(*dependencies: Any) -> APIRouter:
-    """A router under /api. AuthMiddleware asks for a token for every path that is not public."""
-    return APIRouter(
-        prefix="/api", route_class=DatabaseRoute, dependencies=[with_token, *dependencies]
-    )
-
-
-def require_role(*roles: models.Role) -> Any:
-    """The role comes first; then each operation filters by ownership and answers 404."""
-
-    def require(request: Request) -> None:
-        if request.state.user.role not in roles:
-            raise HTTPException(403)
-
-    return Depends(require)
+def protected_router() -> APIRouter:
+    """A router under /api, whose endpoints take a token. Who may call each one is declared on it
+    (api.security)."""
+    return APIRouter(prefix="/api", route_class=DatabaseRoute, dependencies=[with_token])
 
 
 def _require_json(request: Request) -> None:

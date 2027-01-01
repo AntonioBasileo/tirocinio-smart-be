@@ -27,7 +27,7 @@ raggiunto.
 Nel registro delle presenze si inseriscono e si correggono solo giornate dal giorno in cui il tirocinio è
 diventato attivo (`startedAt`, data italiana) fino a oggi.
 
-L'elenco degli endpoint è nei file di `api/routes/`; con `DJANGO_DEBUG=true` lo schema completo, con corpi e
+L'elenco degli endpoint, ciascuno con chi può chiamarlo, è nei file di `api/routes/`; con `DJANGO_DEBUG=true` lo schema completo, con corpi e
 risposte, è in `GET /api/openapi.json`.
 
 ### Accesso
@@ -122,7 +122,7 @@ formato OAuth2. Si controlla prima il ruolo (403), poi la proprietà: ciò che n
 | --- | --- |
 | `config/` | impostazioni, database, punto di ingresso ASGI |
 | `tirocinio/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), comandi |
-| `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (interceptor), `routing.py` (base dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
+| `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (interceptor), `security.py` (chi può chiamare una rotta), `routing.py` (base dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
 
 ## Installazione
 
@@ -351,6 +351,13 @@ Ogni ente ha la sua installazione, con la stessa immagine. Per ciascuna servono:
 **Due copie configurate sullo stesso database non vengono rilevate:** condividerebbero utenti e dati. I
 permessi dell'utente del database limitati al proprio la proteggono da questo errore.
 
+- Nei `GRANT` di MySQL, sul nome del database `_` e `%` sono caratteri jolly: evitarli nei nomi, o scrivere
+  `\_` (per esempio ``ON `tirocinio\_ente`.*``), altrimenti il permesso può valere anche per altri database.
+- Prima del primo `migrate` di ogni ente controllare `DB_NAME` e `DB_USER`: devono essere i suoi.
+- `DJANGO_CSRF_TRUSTED_ORIGINS` non deve mai contenere siti di altri enti.
+- Con un server MySQL in comune, dare a ogni utente un limite di connessioni (`MAX_USER_CONNECTIONS`),
+  sufficiente per le sue repliche (vedi [Note per il cluster](#note-per-il-cluster)).
+
 ### Migrazioni e primo avvio
 
 Il server non esegue mai `migrate`. A ogni rilascio che ne ha, **un solo Job** con la stessa immagine,
@@ -399,12 +406,12 @@ viste, URLconf né middleware di Django.
 - I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
   li cerca lì.
 - Gli endpoint sono funzioni `def` (non `async`, salvo i due di salute, che non usano l'ORM): `DatabaseRoute` chiude la connessione nello stesso
-  thread. Il router di un file di ruolo nasce da `protected_router(require_role(...))`, quindi un endpoint
-  aggiunto lì è già protetto. In `common.py` si usa `router` (con la dipendenza del ruolo sul singolo
-  endpoint), o `public` solo per ciò che `AuthMiddleware` lascia passare senza token. Un router nuovo si
-  aggiunge a `ROUTERS` in `api/routes/__init__.py`.
+  thread. Nei file di ruolo e in `common.py` si usa `router`, che nasce da `protected_router()`; in
+  `common.py` le rotte pubbliche stanno su `public`. Chi può chiamarle lo dice l'annotazione, non il router:
+  vedi [Dichiarare una rotta](#dichiarare-una-rotta). Un router nuovo usa `DatabaseRoute` (o `SecuredRoute`
+  per funzioni `async`) e si aggiunge a `ROUTERS` in `api/routes/__init__.py`.
 - Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio/services/`, con le loro
-  transazioni. Prima il ruolo (dipendenza del router), poi il filtro di proprietà nella query: ciò che non
+  transazioni. Prima il ruolo (`AuthMiddleware`), poi il filtro di proprietà nella query: ciò che non
   si può vedere risponde 404. Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le
   righe, perché nel frattempo può essere stato revocato.
 - Le righe si bloccano sempre in quest'ordine: utenti, azienda, offerta, profilo dello studente, tirocinio.
@@ -413,8 +420,8 @@ viste, URLconf né middleware di Django.
 - Richieste e risposte in `api/schemas/`: `Input` (proprietà in più rifiutate) e `Output`, camelCase sul
   filo; testi obbligatori con `_text` e facoltativi con `_optional_text`. Le risposte si compongono in
   `api/presenters.py`.
-- `api/auth.py::AuthMiddleware` è l'interceptor: ogni richiesta vuole un access token, salvo quelle in
-  `PUBLIC`. Un endpoint nuovo è quindi protetto.
+- `api/auth.py::AuthMiddleware` è l'interceptor, l'unico punto che controlla token e ruolo (letto dal
+  database a ogni richiesta): applica ciò che la rotta dichiara.
 - Errori sempre `application/problem+json` (`api/errors.py`), salvo il formato OAuth2 di `token` e
   `revoke_token`. Le eccezioni di dominio si traducono in `api/main.py`.
 - Per OAuth2 si usano validatore e backend di django-oauth-toolkit, non le sue viste
@@ -423,6 +430,31 @@ viste, URLconf né middleware di Django.
 L'accesso è limitato a 5 tentativi ogni 15 minuti per indirizzo (per IPv6 la rete /64) e account, e a 50
 per indirizzo; dopo 11 tentativi falliti su un account da qualsiasi indirizzo, dal dodicesimo ogni
 verifica viene rallentata, fino a 5 secondi, senza bloccarlo. I contatori stanno nel database.
+
+### Dichiarare una rotta
+
+Ogni endpoint ha **una sola** annotazione di `api/security.py`, scritta **sotto** il decoratore della rotta:
+
+```python
+@router.post("/proposals", status_code=201, dependencies=[JSON])
+@roles_allowed(models.Role.PROFESSOR)
+def propose(...): ...
+```
+
+| Annotazione | Chi passa | Gli altri |
+| --- | --- | --- |
+| `@roles_allowed(ruolo, ...)` | utenti collegati con uno di quei ruoli | 401 senza token valido, 403 per ruolo |
+| `@authenticated` | qualsiasi utente collegato | 401 |
+| `@permit_all` | chiunque, anche con un token scaduto o non valido | |
+| `@permit_all(read_token=False)` | chiunque; il token non viene cercato (sonde) | |
+
+Se l'annotazione manca, o sta sopra il decoratore della rotta, **l'applicazione non parte**; il middleware
+comunque nega la rotta. Due annotazioni sulla stessa funzione sono un errore. `@permit_all` non toglie le altre
+protezioni: il controllo di `Origin` e i limiti ai tentativi restano.
+
+Come seconda difesa, una rotta si esegue solo se è quella che il middleware ha controllato: altrimenti 403.
+**Non usare `app.frontend()` né `router.frontend()`** di FastAPI, e non montare altre applicazioni: non
+possono dichiarare chi le chiama, e all'avvio l'applicazione si ferma.
 
 ## Test
 

@@ -7,18 +7,20 @@ from fastapi.responses import Response
 
 from api import presenters
 from api.routes import common as common_routes
-from api.routing import JSON, REGISTER, Paging, protected_router, require_role
+from api.routing import JSON, REGISTER, Paging, protected_router
 from api.schemas import common as common_schemas
 from api.schemas import professor as professor_schemas
+from api.security import roles_allowed
 from tirocinio import models
 from tirocinio.services import professor as professor_services
 from tirocinio.services.common import lookups as lookups_services
 
-# Every endpoint of this file asks for the role: a new one too.
-router = protected_router(require_role(models.Role.PROFESSOR))
+# Every endpoint declares roles_allowed(models.Role.PROFESSOR): see api.security.
+router = protected_router()
 
 
 @router.get("/students")
+@roles_allowed(models.Role.PROFESSOR)
 def list_students(
     request: Request,
     query: Paging,
@@ -29,11 +31,13 @@ def list_students(
 
 
 @router.get("/students/{student_id}")
+@roles_allowed(models.Role.PROFESSOR)
 def get_student(request: Request, student_id: str) -> common_schemas.StudentProfileOutput:
     return presenters.profile(lookups_services.followed_student(request.state.user, student_id))
 
 
 @router.post("/proposals", status_code=201, dependencies=[JSON])
+@roles_allowed(models.Role.PROFESSOR)
 def propose(
     request: Request, body: professor_schemas.ProposalInput
 ) -> common_schemas.ProposalOutput:
@@ -44,6 +48,7 @@ def propose(
 
 
 @router.get("/students/{student_id}/recommendations")
+@roles_allowed(models.Role.PROFESSOR)
 def student_recommendations(request: Request, student_id: str) -> common_schemas.Recommendations:
     lookups_services.followed_student(
         request.state.user, student_id
@@ -57,6 +62,7 @@ def student_recommendations(request: Request, student_id: str) -> common_schemas
     response_class=Response,
     dependencies=[JSON],
 )
+@roles_allowed(models.Role.PROFESSOR)
 def approve_register(
     request: Request, internship_id: str, body: professor_schemas.FinalApproval
 ) -> None:

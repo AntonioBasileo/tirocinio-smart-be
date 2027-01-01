@@ -3,7 +3,10 @@
 import re
 from uuid import uuid4
 
+from fastapi.routing import iter_route_contexts
+
 from api.main import create_app
+from api.security import access_of
 from tests.test_api import EXPECTED_PROTECTED, EXPECTED_PUBLIC, declared_routes
 from tests.world import WorldTestCase, entry_body, make_entry, offer_body
 from tirocinio.models import (
@@ -82,6 +85,15 @@ class RoleMatrixTests(WorldTestCase):
     def test_the_matrix_covers_every_protected_route(self):
         self.assertEqual(set(MATRIX), EXPECTED_PROTECTED)
         self.assertEqual(set(MATRIX), declared_routes(create_app()) - EXPECTED_PUBLIC)
+
+    def test_each_route_declares_the_roles_of_the_matrix(self):
+        declared = {
+            (method, route.path): access_of(route).roles or frozenset(ALL)
+            for route in iter_route_contexts(create_app().routes)
+            for method in route.methods
+            if not access_of(route).public
+        }
+        self.assertEqual(declared, {key: frozenset(roles) for key, roles in MATRIX.items()})
 
     def test_every_route_needs_a_token(self):
         for method, path in MATRIX:

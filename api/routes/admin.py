@@ -6,19 +6,21 @@ from fastapi import Query, Request
 from fastapi.responses import Response
 
 from api import presenters
-from api.routing import JSON, Paging, protected_router, require_role
+from api.routing import JSON, Paging, protected_router
 from api.schemas import admin as admin_schemas
 from api.schemas import common as common_schemas
+from api.security import roles_allowed
 from tirocinio import models
 from tirocinio.services import admin as admin_services
 from tirocinio.services.common import catalog as catalog_services
 from tirocinio.services.common import lookups as lookups_services
 
-# Every endpoint of this file asks for the role: a new one too.
-router = protected_router(require_role(models.Role.ADMIN))
+# Every endpoint declares roles_allowed(models.Role.ADMIN): see api.security.
+router = protected_router()
 
 
 @router.get("/users")
+@roles_allowed(models.Role.ADMIN)
 def list_users(
     query: Paging, role: models.Role | None = None
 ) -> common_schemas.Page[admin_schemas.ManagedUser]:
@@ -26,6 +28,7 @@ def list_users(
 
 
 @router.post("/users", status_code=201, dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def create_user(request: Request, body: admin_schemas.NewUser) -> admin_schemas.UserWithPassword:
     """A student comes with their profile."""
     profile = body.model_dump()
@@ -37,12 +40,14 @@ def create_user(request: Request, body: admin_schemas.NewUser) -> admin_schemas.
 
 
 @router.post("/users/{user_id}/temporary-password")
+@roles_allowed(models.Role.ADMIN)
 def reset_password(request: Request, user_id: str) -> admin_schemas.UserWithPassword:
     user, credential = admin_services.reset_password(request.state.user, user_id)
     return presenters.user_with_password(user, credential)
 
 
 @router.post("/users/{user_id}/deactivate", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def deactivate_user(
     request: Request, user_id: str, body: admin_schemas.Deactivation
 ) -> admin_schemas.ManagedUser:
@@ -51,6 +56,7 @@ def deactivate_user(
 
 
 @router.post("/users/{user_id}/reactivate")
+@roles_allowed(models.Role.ADMIN)
 def reactivate_user(request: Request, user_id: str) -> admin_schemas.UserWithPassword:
     user, credential = admin_services.reactivate(request.state.user, user_id)
     return presenters.user_with_password(user, credential)
@@ -62,12 +68,14 @@ def reactivate_user(request: Request, user_id: str) -> admin_schemas.UserWithPas
     response_class=Response,
     dependencies=[JSON],
 )
+@roles_allowed(models.Role.ADMIN)
 def erase_student(request: Request, user_id: str, body: admin_schemas.Erasure) -> None:
     """Deletes a student and all their data: it cannot be undone."""
     admin_services.erase_student(request.state.user, user_id, body.confirm_email)
 
 
 @router.put("/users/{user_id}/student-number", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def set_student_number(
     request: Request, user_id: str, body: admin_schemas.StudentNumber
 ) -> admin_schemas.ManagedUser:
@@ -76,6 +84,7 @@ def set_student_number(
 
 
 @router.get("/companies")
+@roles_allowed(models.Role.ADMIN)
 def list_companies(
     query: Paging,
     agreement_status: Annotated[
@@ -88,6 +97,7 @@ def list_companies(
 
 
 @router.post("/companies", status_code=201, dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def create_company(
     request: Request, body: admin_schemas.CompanyInput
 ) -> admin_schemas.CompanyWithPassword:
@@ -99,6 +109,7 @@ def create_company(
 
 
 @router.put("/companies/{company_id}/agreement", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def set_agreement(
     request: Request, company_id: str, body: admin_schemas.Agreement
 ) -> admin_schemas.CompanyOutput:
@@ -107,6 +118,7 @@ def set_agreement(
 
 
 @router.put("/companies/{company_id}/delegate", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def replace_delegate(
     request: Request, company_id: str, body: admin_schemas.Delegate
 ) -> admin_schemas.CompanyWithPassword:
@@ -118,6 +130,7 @@ def replace_delegate(
 
 
 @router.get("/companies/{company_id}/pending-requests")
+@roles_allowed(models.Role.ADMIN)
 def company_pending_requests(request: Request, company_id: str) -> common_schemas.PendingRequests:
     """For the confirmation before an agreement is ended."""
     company = lookups_services.get(admin_services.companies(), company_id)
@@ -126,6 +139,7 @@ def company_pending_requests(request: Request, company_id: str) -> common_schema
 
 
 @router.put("/settings/internship-hours", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def set_default_hours(
     request: Request, body: common_schemas.HourDefaults
 ) -> common_schemas.HourDefaultsOutput:
@@ -134,6 +148,7 @@ def set_default_hours(
 
 
 @router.post("/internships/{internship_id}/interrupt", dependencies=[JSON])
+@roles_allowed(models.Role.ADMIN)
 def interrupt_internship(
     request: Request, internship_id: str, body: admin_schemas.Interruption
 ) -> common_schemas.InternshipOutput:

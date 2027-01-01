@@ -1,11 +1,13 @@
-"""The interceptor that requires an access token for every request, and the sign-in cookie."""
+"""The interceptor that decides who may call each route (api.security), and the sign-in
+cookie."""
 
-from collections.abc import Callable, Set
+from collections.abc import Callable
 from functools import wraps
 
 from django.conf import settings
 from django.db import close_old_connections
 from fastapi.concurrency import run_in_threadpool
+from starlette._utils import get_route_path
 from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -14,6 +16,7 @@ from tirocinio.models import User
 from tirocinio.services.common import accounts as accounts_services
 
 from .errors import http_problem, problem
+from .security import CHECKED_ROUTE, Access, access_of, find_route
 
 LOGIN_PATH = "/api/auth/login"
 LOGOUT_PATH = "/api/auth/logout"
@@ -25,22 +28,6 @@ FIRST_PASSWORD_PATH = "/api/auth/first-password"  # noqa: S105
 LIVE_PATH = "/health/live"
 READY_PATH = "/health/ready"
 
-# Any other request needs a token, even for a path that does not exist.
-PUBLIC = frozenset(
-    {
-        ("POST", LOGIN_PATH),
-        ("POST", LOGOUT_PATH),
-        ("GET", AUTHORIZE_PATH),
-        ("POST", TOKEN_PATH),
-        ("POST", REVOKE_PATH),
-        ("POST", FIRST_PASSWORD_PATH),
-        ("GET", LIVE_PATH),
-        ("GET", READY_PATH),
-    }
-)
-# The probes: public, and they do not even look at a token, which would be searched in the
-# database: `live` must answer when the database does not.
-TOKENLESS = frozenset({("GET", LIVE_PATH), ("GET", READY_PATH)})
 # They act on the sign-in cookie, which the browser sends by itself: the origin must be declared.
 ORIGIN_REQUIRED = frozenset(
     {("POST", LOGIN_PATH), ("POST", LOGOUT_PATH), ("POST", FIRST_PASSWORD_PATH)}
@@ -97,12 +84,15 @@ def _is_allowed_origin(scope: Scope, headers: Headers) -> bool:
 
 
 class AuthMiddleware:
-    """Lets through only the public requests and those with a valid access token in the
-    Authorization header. It puts the user, or None, in `request.state`."""
+    """The only check of tokens and roles. It lets through what the route of the request declares
+    (api.security): everything for `permit_all`, otherwise a valid access token in the
+    Authorization header and, for `roles_allowed`, one of those roles. A route without a
+    declaration is closed, and a path of no route asks for a token before answering 404 or 405.
+    It puts the user, or None, in `request.state`."""
 
-    def __init__(self, app: ASGIApp, public: Set[tuple[str, str]] = PUBLIC) -> None:
+    def __init__(self, app: ASGIApp, exempt: frozenset[str] = frozenset()) -> None:
         self.app = app
-        self.public = public
+        self.exempt = exempt  # Public paths that are not endpoints of ours: the OpenAPI schema.
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
@@ -114,25 +104,43 @@ class AuthMiddleware:
             return
 
         headers = Headers(scope=scope)
-        request = (scope["method"], scope["path"])
+        path = get_route_path(scope)  # The one the router matches.
         # Against CSRF: in these requests a browser always declares the origin.
         if scope["method"] not in ("GET", "HEAD", "OPTIONS"):
             if "origin" in headers:
                 forbidden = not _is_allowed_origin(scope, headers)
             else:
-                forbidden = request in ORIGIN_REQUIRED
+                forbidden = (scope["method"], path) in ORIGIN_REQUIRED
             if forbidden:
                 response = problem(403, "CSRF_FAILED", "Origine della richiesta non consentita")
                 await response(scope, receive, send)
                 return
 
+        route = find_route(scope)
+        if route is None:
+            access = None
+        elif path in self.exempt:
+            access = Access(public=scope["method"] == "GET")
+        else:
+            access = access_of(route)
+
         scheme, _, token = headers.get("authorization", "").partition(" ")
-        bearer = scheme.lower() == "bearer" and request not in TOKENLESS
+        bearer = scheme.lower() == "bearer" and (access is None or access.read_token)
         token = token.strip() if bearer else ""
         user = await run_in_threadpool(_find_user, token) if token else None
-        if user is None and request not in self.public:
-            response = http_problem(401, headers={"WWW-Authenticate": "Bearer"})
-            await response(scope, receive, send)
-            return
-        scope["state"] = {**scope.get("state", {}), "user": user}
+        if access is None or not access.public:
+            if user is None:
+                response = http_problem(401, headers={"WWW-Authenticate": "Bearer"})
+            # No route: the router answers. A route nobody declared, or of other roles: closed.
+            elif route is not None and (
+                access is None or (access.roles and user.role not in access.roles)
+            ):
+                response = http_problem(403)
+            else:
+                response = None
+            if response is not None:
+                await response(scope, receive, send)
+                return
+        checked = route.original_route if route else None  # See SecuredRoute.
+        scope["state"] = {**scope.get("state", {}), "user": user, CHECKED_ROUTE: checked}
         await self.app(scope, receive, send)

@@ -18,9 +18,10 @@ from tirocinio.rules import RuleViolation
 from tirocinio.services.common.accounts import TooManyAttempts, WeakPassword
 
 from .access_log import redact_access_log
-from .auth import PUBLIC, AuthMiddleware
+from .auth import AuthMiddleware
 from .errors import RULE_ERRORS, ApiError, http_problem, problem
 from .routes import ROUTERS
+from .security import check_access_declarations
 
 logger = logging.getLogger(__name__)
 
@@ -180,12 +181,14 @@ def create_app() -> FastAPI:
     )
     for router in ROUTERS:
         app.include_router(router)
+    # The OpenAPI schema is the only public path that is not an endpoint of ours.
+    exempt = frozenset({openapi_url} if openapi_url else ())
+    check_access_declarations(app, exempt)
     redact_access_log(ROUTERS)
     _register_error_handlers(app)
 
     # The last added comes first.
-    public_requests = PUBLIC | {("GET", openapi_url)} if openapi_url else PUBLIC
-    app.add_middleware(AuthMiddleware, public=public_requests)
+    app.add_middleware(AuthMiddleware, exempt=exempt)
     app.add_middleware(BodySizeMiddleware)
     app.add_middleware(AllowedHostMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)

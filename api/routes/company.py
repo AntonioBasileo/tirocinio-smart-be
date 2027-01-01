@@ -4,14 +4,15 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from api import presenters
-from api.routing import JSON, REGISTER, protected_router, require_role
+from api.routing import JSON, REGISTER, protected_router
 from api.schemas import common as common_schemas
 from api.schemas import company as company_schemas
+from api.security import roles_allowed
 from tirocinio import models
 from tirocinio.services import company as company_services
 
-# Every endpoint of this file asks for the role: a new one too.
-router = protected_router(require_role(models.Role.COMPANY))
+# Every endpoint declares roles_allowed(models.Role.COMPANY): see api.security.
+router = protected_router()
 
 
 @router.post(
@@ -20,6 +21,7 @@ router = protected_router(require_role(models.Role.COMPANY))
     response_class=Response,
     dependencies=[JSON],
 )
+@roles_allowed(models.Role.COMPANY)
 def approve_entries(request: Request, internship_id: str, body: company_schemas.Approvals) -> None:
     seen = [(entry.id, entry.version) for entry in body.entries]
     company_services.approve_entries(request.state.user, internship_id, seen)
@@ -31,6 +33,7 @@ def approve_entries(request: Request, internship_id: str, body: company_schemas.
     response_class=Response,
     dependencies=[JSON],
 )
+@roles_allowed(models.Role.COMPANY)
 def reject_entry(
     request: Request, internship_id: str, entry_id: str, body: company_schemas.EntryRejection
 ) -> None:
@@ -40,6 +43,7 @@ def reject_entry(
 
 
 @router.post("/internships/{internship_id}/feedback", status_code=201, dependencies=[JSON])
+@roles_allowed(models.Role.COMPANY)
 def add_feedback(
     request: Request, internship_id: str, body: company_schemas.FeedbackInput
 ) -> common_schemas.FeedbackOutput:

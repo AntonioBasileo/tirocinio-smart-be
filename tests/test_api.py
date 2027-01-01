@@ -10,9 +10,10 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.test import SimpleTestCase, override_settings
 from fastapi import APIRouter
+from fastapi.routing import iter_route_contexts
 
-from api.auth import PUBLIC
 from api.main import create_app
+from api.security import SecuredRoute, access_of, authenticated
 from tests.browser import Browser, run_asgi
 from tests.support import FORM, OAuthTestCase, make_company, make_user
 from tirocinio.models import Role
@@ -184,22 +185,37 @@ class InterceptorTests(OAuthTestCase):
         response = Browser().get("/api/me", {"authorization": f"bearer {self.token}"})
         self.assertEqual(response.status_code, 200)
 
-    def test_a_new_route_is_protected_without_doing_anything(self):
-        router = APIRouter()
+    def test_a_new_route_is_closed_until_it_says_who_may_call_it(self):
+        undeclared, declared = APIRouter(), APIRouter(route_class=SecuredRoute)
 
-        @router.get("/new/{item}")
+        @undeclared.get("/new/{item}")
         def new(item: str):
             return {"item": item}
 
+        @declared.get("/declared/{item}")
+        @authenticated
+        def known(item: str):
+            return {"item": item}
+
         app = create_app()
-        app.include_router(router, prefix="/api")
-        self.assert_unauthenticated(Browser(app=app).get("/api/new/1"))
+        app.include_router(undeclared, prefix="/api")
+        app.include_router(declared, prefix="/api")
+        for path in ("/api/new/1", "/api/declared/1"):
+            self.assert_unauthenticated(Browser(app=app).get(path))
         response = Browser(app=app).get("/api/new/1", self.authorization)
+        self.assert_problem(response, 403, "FORBIDDEN")
+        response = Browser(app=app).get("/api/declared/1", self.authorization)
         self.assertEqual(response.status_code, 200)
 
     def test_public_routes_are_exactly_the_access_endpoints(self):
-        self.assertEqual(PUBLIC, EXPECTED_PUBLIC)
         app = create_app()
+        public = {
+            (method, route.path)
+            for route in iter_route_contexts(app.routes)
+            for method in route.methods
+            if access_of(route).public
+        }
+        self.assertEqual(public, EXPECTED_PUBLIC)
         declared = declared_routes(app)
         self.assertEqual(declared, EXPECTED_PUBLIC | EXPECTED_PROTECTED)
         for method, path in sorted(declared):
