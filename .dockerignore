@@ -13,4 +13,6 @@
 **/*.sqlite3
 **/*.pem
 **/*.key
+**/*.p12
+**/*.pfx
 config/test_settings.py

@@ -26,7 +26,7 @@ class ImageTests(SimpleTestCase):
         self.assertCountEqual(allowed, [*APPLICATION, "requirements.txt"])
         # After the exceptions, so that they hold inside the listed folders too.
         last_exception = max(i for i, rule in enumerate(rules) if rule.startswith("!"))
-        for secret in ("**/.env*", "**/*.pem", "**/*.key"):
+        for secret in ("**/.env*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx"):
             with self.subTest(secret=secret):
                 self.assertIn(secret, rules[last_exception:])
 
