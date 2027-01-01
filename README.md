@@ -224,8 +224,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
   riservare a un secondo utente.
 - Le date sono salvate in UTC.
 
-Le migrazioni `0001` e `0002` risultano applicate senza errori a un MySQL; la `0003`, che elimina la tabella
-del vecchio registro delle azioni con il suo contenuto, e le successive sono state provate solo su SQLite.
+Le migrazioni fino alla `0008` risultano applicate senza errori a un MySQL. La `0003` elimina la tabella
+del vecchio registro delle azioni con il suo contenuto.
 La `0005` rende attivo chi non aveva ancora accettato l'invito, con una password provvisoria già scaduta:
 l'admin gliene genera una. La `0006` elimina le tabelle degli inviti, dei link di recupero e delle
 registrazioni in sospeso, con il loro contenuto. Le variabili `DJANGO_EMAIL_*` rimaste in `.env.example` o
@@ -272,6 +272,115 @@ Il front end chiama il back end dalla stessa origine, senza CORS: in locale il p
 `/api` a `http://localhost:8080`, **senza** `changeOrigin: true`, che farebbe fallire il controllo di
 `Origin`.
 
+## Controlli di salute
+
+Per le sonde di Kubernetes, pubblici e senza corpo quando va tutto bene. Sono **fuori da `/api`**, l'unico
+prefisso che l'ingress inoltra al back end: le sonde chiamano direttamente la copia, e dall'esterno non si
+raggiungono. L'ingress non deve inoltrare `/health` né riscrivere i percorsi.
+
+- `GET /health/live`: 204 se il processo risponde. Non usa il database, per non far riavviare le copie
+  quando è il database a non rispondere.
+- `GET /health/ready`: 204 se risponde anche il database, altrimenti 503. Risponde entro 2,5 secondi.
+  Ogni processo interroga il database al massimo una volta ogni 5 secondi, con una connessione propria che
+  aspetta 2 secondi a operazione, qualunque sia il numero di richieste.
+
+Un token inviato a questi due indirizzi è ignorato, senza cercarlo nel database.
+
+Il controllo su `DJANGO_ALLOWED_HOSTS` vale anche qui, e le sonde chiamano l'IP del pod: ognuna deve
+dichiarare in `Host` uno dei nomi ammessi. `timeoutSeconds` deve superare i 2,5 secondi:
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: 8080
+    httpHeaders:
+      - name: Host
+        value: tirocini.example.org   # uno dei nomi di DJANGO_ALLOWED_HOSTS
+  timeoutSeconds: 3
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: 8080
+    httpHeaders:
+      - name: Host
+        value: tirocini.example.org
+  timeoutSeconds: 3
+```
+
+Le risposte positive non compaiono nel log di accesso; quelle negative sì.
+
+## Docker e Kubernetes
+
+Un'immagine, la stessa per ogni installazione: tutto ciò che cambia o è segreto arriva dall'ambiente.
+
+```sh
+docker build -t tirocinio-smart-be .                          # per l'architettura della macchina
+docker build --platform linux/amd64 -t tirocinio-smart-be .   # per un cluster amd64
+```
+
+- Nell'immagine entrano solo `manage.py`, `api/`, `config/`, `tirocinio/` e le dipendenze
+  (`.dockerignore` elenca ciò che entra, non ciò che resta fuori): `.env.example` non ci finisce.
+- Il server ascolta sulla porta 8080 con l'utente 10001, e alla chiusura aspetta fino a 25 secondi le
+  richieste in corso: `terminationGracePeriodSeconds` di almeno 35.
+- L'immagine base è fissata per digest. Va aggiornata a ogni patch di Python o di Debian; non va sostituita
+  con `--build-arg`.
+
+### Variabili
+
+- Segrete (da un Secret): `DJANGO_SECRET_KEY`, `DB_USER`, `DB_PASSWORD`. La chiave è
+  uguale tra le repliche di una stessa installazione e **diversa per ogni ente**.
+- Obbligatorie: `DB_NAME`, `DB_HOST`, `DB_SSL_CA` (percorso del certificato, montato come file leggibile
+  dall'utente 10001; serve per ogni database non su loopback), `DJANGO_ALLOWED_HOSTS` (il nome pubblico),
+  `DJANGO_FRONTEND_URL` (in `https`), `FORWARDED_ALLOW_IPS`.
+- Facoltative: `DB_PORT`, `DJANGO_CSRF_TRUSTED_ORIGINS`.
+- `DJANGO_DEBUG` non va impostata.
+
+### Una copia per ogni ente
+
+Ogni ente ha la sua installazione, con la stessa immagine. Per ciascuna servono:
+
+- un **database proprio** e un **utente del database proprio**, con permessi solo su quello (il server MySQL
+  può essere lo stesso);
+- un **Secret** e un **ConfigMap** propri (le [variabili](#variabili)), per esempio in un namespace dedicato;
+- un **nome di sito proprio**, in `DJANGO_ALLOWED_HOSTS` e `DJANGO_FRONTEND_URL`. Più enti sullo stesso nome
+  con percorsi diversi non sono supportati: percorsi `/api` e cookie di accesso coinciderebbero;
+- `migrate` a ogni rilascio che ne ha, e una volta `createsuperuser` e `create_frontend_client` con il nome
+  del sito di quell'ente (vedi [sotto](#migrazioni-e-primo-avvio)).
+
+**Due copie configurate sullo stesso database non vengono rilevate:** condividerebbero utenti e dati. I
+permessi dell'utente del database limitati al proprio la proteggono da questo errore.
+
+### Migrazioni e primo avvio
+
+Il server non esegue mai `migrate`. A ogni rilascio che ne ha, **un solo Job** con la stessa immagine,
+prima delle nuove copie: `python manage.py migrate`, dopo un backup e senza ripetizioni automatiche
+(`backoffLimit: 0`, `restartPolicy: Never`): vedi [sopra](#preparare-mysql) cosa fare se si interrompe.
+
+Una volta per installazione: `python manage.py createsuperuser` (in un terminale dentro un contenitore,
+`kubectl exec -it`) e `python manage.py create_frontend_client https://<nome>/auth/callback`. Da pianificare:
+`python manage.py cleartokens`.
+
+### Proxy
+
+`FORWARDED_ALLOW_IPS` elenca gli indirizzi o le reti (CIDR) dell'ingress, **mai `*`**, con la rete più
+stretta possibile: chiunque vi stia dentro può dichiarare l'indirizzo client che vuole. Senza, tutti gli
+utenti risultano avere l'indirizzo dell'ingress (limite ai tentativi in comune) e lo schema `http`, e
+l'accesso risponde 403. Valgono le altre regole di [Prima della produzione](#prima-della-produzione). Il log
+di accesso dell'ingress registra id e ricerche con nomi ed email: va ridotto o disattivato.
+
+### Note per il cluster
+
+- `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+  `capabilities: { drop: [ALL] }`, `seccompProfile: { type: RuntimeDefault }`.
+- `automountServiceAccountToken: false`: l'applicazione non usa le API di Kubernetes.
+- Limiti (`resources.limits`) di CPU e memoria, con valori scelti misurando l'installazione.
+- Log raccolti in un sistema centrale, con accesso limitato e una durata di conservazione stabilita:
+  contengono indirizzi dei client e id degli amministratori.
+- NetworkPolicy che lascia raggiungere la porta 8080 solo dall'ingress (e dalle sonde del nodo).
+- `max_connections` di MySQL oltre 40 per ogni copia.
+- Le sonde sono descritte in [Controlli di salute](#controlli-di-salute).
+
 ## Standard delle API
 
 Django possiede i dati (modello, migrazioni, utenti e password); tutto l'HTTP è di FastAPI. Non ci sono
@@ -285,11 +394,11 @@ viste, URLconf né middleware di Django.
   ruolo, e `common.py` non importa i file di ruolo.
 - In `tirocinio/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
   visibilità, pagine), `accounts.py` (accessi e password), `temporary_passwords.py`, `catalog.py` (offerte),
-  `internships.py` e `register.py` (registro, notifiche, feedback). Si importa il modulo che serve:
-  `__init__.py` non riespone nulla.
+  `internships.py`, `register.py` (registro, notifiche, feedback) e `health.py` (database
+  raggiungibile). Si importa il modulo che serve: `__init__.py` non riespone nulla.
 - I modelli restano nell'app `tirocinio`: `tirocinio/models/__init__.py` li importa tutti, perché Django
   li cerca lì.
-- Gli endpoint sono funzioni `def` (non `async`): `DatabaseRoute` chiude la connessione nello stesso
+- Gli endpoint sono funzioni `def` (non `async`, salvo i due di salute, che non usano l'ORM): `DatabaseRoute` chiude la connessione nello stesso
   thread. Il router di un file di ruolo nasce da `protected_router(require_role(...))`, quindi un endpoint
   aggiunto lì è già protetto. In `common.py` si usa `router` (con la dipendenza del ruolo sul singolo
   endpoint), o `public` solo per ciò che `AuthMiddleware` lascia passare senza token. Un router nuovo si

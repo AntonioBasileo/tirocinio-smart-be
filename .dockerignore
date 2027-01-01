@@ -1,0 +1,16 @@
+# Everything is left out but what is listed: a new file with secrets cannot get in by mistake.
+*
+!manage.py
+!requirements.txt
+!api
+!config
+!tirocinio
+
+# Left out also inside the directories above.
+**/.env*
+**/__pycache__
+**/*.py[cod]
+**/*.sqlite3
+**/*.pem
+**/*.key
+config/test_settings.py
