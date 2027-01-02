@@ -1,11 +1,10 @@
 """Requests and responses used by more than one role, or public, in camel case."""
 
+from collections.abc import Callable
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from django.core.exceptions import ValidationError
-from django.core.validators import validate_email
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -24,7 +23,7 @@ from tirocinio_smart.models import (
     RegisterEntry,
     Role,
 )
-from tirocinio_smart.validators.common import MAX_PASSWORD_LENGTH
+from tirocinio_smart.validators.common import MAX_PASSWORD_LENGTH, is_email
 
 MAX_REQUIRED_HOURS = 10_000
 
@@ -76,15 +75,12 @@ def _optional_text(max_length: int) -> Any:
     return Annotated[text | None, BeforeValidator(_blank_to_none)]
 
 
-def _checked(validator: Any) -> AfterValidator:
-    """A validator of Django as one of Pydantic."""
+def _checked(is_valid: Callable[[str], bool]) -> AfterValidator:
+    """A check of the application as a validator of Pydantic."""
 
     def check(value: str | None) -> str | None:
-        if value is not None:
-            try:
-                validator(value)
-            except ValidationError:
-                raise ValueError("Invalid value") from None
+        if value is not None and not is_valid(value):
+            raise ValueError("Invalid value")
         return value
 
     return AfterValidator(check)
@@ -93,10 +89,10 @@ def _checked(validator: Any) -> AfterValidator:
 Email = _text(254)
 
 
-NewEmail = Annotated[Email, _checked(validate_email)]
+NewEmail = Annotated[Email, _checked(is_email)]
 
 
-# The other rules of a new password are the validators of Django.
+# The other rules of a new password are in tirocinio_smart.validators.
 Password = _required_text(StringConstraints(max_length=MAX_PASSWORD_LENGTH))
 
 

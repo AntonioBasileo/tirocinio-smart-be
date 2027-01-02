@@ -1,11 +1,11 @@
 """Offers, default hours, trainee profile, proposals and paged lists (contract §1, §5, §6)."""
 
-from unittest import mock
 from uuid import uuid4
 
-from django.db.models import QuerySet
+from sqlalchemy import insert, select, update
 
-from tests.support import make_user
+from tests.orm import before_lock, rows
+from tests.support import make_user, save
 from tests.world import (
     WorldTestCase,
     make_offer,
@@ -41,7 +41,7 @@ class OfferTests(WorldTestCase):
             status="DISABLED",
             host_organization=self.host_organization,
         )
-        before = Offer.objects.count()
+        before = rows(Offer).count()
         for asked in (None, self.admin.id, off.id, uuid4()):
             with self.subTest(hostTutorId=asked):
                 self.refused(
@@ -53,19 +53,19 @@ class OfferTests(WorldTestCase):
                     offer_body(hostTutorId=asked and str(asked)),
                     "hostTutorId",
                 )
-        self.assertEqual(Offer.objects.count(), before)
+        self.assertEqual(rows(Offer).count(), before)
         body = offer_body(hostTutorId=str(self.other_host_tutor.id))
         made = self.ok(self.admin, "POST", "/api/offers", body, 201)
         self.assertEqual(made["hostOrganization"]["name"], "Other")
 
     def test_no_new_offer_without_agreement_but_the_old_ones_can_be_edited(self):
         self.host_organization.agreement_status = "INACTIVE"
-        self.host_organization.save()
+        save(self.host_organization)
         body = offer_body(hostTutorId=str(self.host_tutor.id))
         for user in (self.admin, self.host_tutor):
             self.refused(user, "POST", "/api/offers", 409, "AGREEMENT_INACTIVE", body)
         self.ok(self.host_tutor, "PUT", f"/api/offers/{self.offer.id}", offer_body())
-        self.assertEqual(Offer.objects.count(), 1)
+        self.assertEqual(rows(Offer).count(), 1)
 
     def test_only_the_admin_changes_the_tutor_within_the_organization(self):
         path = f"/api/offers/{self.offer.id}"
@@ -79,7 +79,7 @@ class OfferTests(WorldTestCase):
             with self.subTest(hostTutorId=bad):
                 body = offer_body(hostTutorId=str(bad), title="No")
                 self.refused(self.admin, "PUT", path, 422, "VALIDATION_ERROR", body, "hostTutorId")
-        self.assertEqual(Offer.objects.get(pk=self.offer.pk).title, "Mio")
+        self.assertEqual(rows(Offer).get(pk=self.offer.pk).title, "Mio")
         made = self.ok(self.admin, "PUT", path, offer_body(hostTutorId=str(colleague.id)))
         self.assertEqual(
             (made["hostTutor"]["id"], made["hostOrganization"]["name"]),
@@ -123,7 +123,7 @@ class OfferTests(WorldTestCase):
     def test_who_sees_which_offers(self):
         closed = make_offer(self.host_organization, title="Chiusa", status="CLOSED")
         self.other_host_organization.agreement_status = "INACTIVE"
-        self.other_host_organization.save()
+        save(self.other_host_organization)
         hidden = make_offer(self.other_host_organization, title="Senza convenzione")
 
         def titles(user, query=""):
@@ -210,7 +210,7 @@ class PageTests(WorldTestCase):
     def test_host_organizations_filter_and_search(self):
         self.other_host_organization.agreement_status = "INACTIVE"
         self.other_host_organization.city = "Salerno"
-        self.other_host_organization.save()
+        save(self.other_host_organization)
         for query in ("agreementStatus=INACTIVE", "q=salerno", "q=it002", "q=OTH"):
             with self.subTest(query=query):
                 found = self.ok(self.admin, "GET", f"/api/host-organizations?{query}")
@@ -237,7 +237,7 @@ class HourSettingsTests(WorldTestCase):
             )
 
     def rows(self):
-        return list(InternshipHoursSettings.objects.values_list("hours", flat=True))
+        return list(rows(InternshipHoursSettings).values_list("hours", flat=True))
 
     def put(self, hours):
         body = {"hours": hours}
@@ -253,24 +253,23 @@ class HourSettingsTests(WorldTestCase):
 
     def test_another_change_just_before_the_write(self):
         """The last one wins, whether the row was there or the other request has just made it."""
-        real = QuerySet.select_for_update
+        model = InternshipHoursSettings
         for present in (True, False):
-            InternshipHoursSettings.objects.all().delete()
+            rows(InternshipHoursSettings).all().delete()
             if present:
                 self.put(300)
             done = []
 
-            def meanwhile(queryset, *args, done=done, **kwargs):
-                if queryset.model is InternshipHoursSettings and not done:
-                    done.append(True)  # Also stops the recursion: the other change locks too.
-                    InternshipHoursSettings.objects.update_or_create(pk=1, defaults={"hours": 10})
-                return real(queryset, *args, **kwargs)
+            def meanwhile(session, done=done):
+                if not done:
+                    done.append(True)
+                    there = session.scalar(select(model.id)) is not None
+                    other = update(model) if there else insert(model).values(id=1)
+                    session.execute(other.values(hours=10))
 
             with (
                 self.subTest(row_present=present),
-                mock.patch.object(
-                    QuerySet, "select_for_update", autospec=True, side_effect=meanwhile
-                ),
+                before_lock(model, meanwhile),
             ):
                 self.put(300)
                 self.assertEqual(done, [True], "the other change never happened")
@@ -317,13 +316,13 @@ class ProfileTests(WorldTestCase):
 
     def test_locked_while_an_internship_is_open(self):
         for status in ("PENDING_HOST", "PENDING_PROMOTER", "ACTIVE"):
-            Internship.objects.all().delete()
+            rows(Internship).all().delete()
             self.internship(status)
             for promoter_tutor in (self.other_promoter_tutor, None):
                 with self.subTest(status=status, promoter_tutor=promoter_tutor):
                     body = self.body(promoter_tutor, hardSkills=["Go"])
                     self.refused(self.trainee, "PUT", self.PATH, 409, "PROMOTER_TUTOR_LOCKED", body)
-            self.assertEqual(TraineeProfile.objects.get(user=self.trainee).hard_skills, [])
+            self.assertEqual(rows(TraineeProfile).get(user=self.trainee).hard_skills, [])
         body = self.body(self.promoter_tutor, hardSkills=["Go"])
         self.assertEqual(self.ok(self.trainee, "PUT", self.PATH, body)["hardSkills"], ["Go"])
 
@@ -375,13 +374,13 @@ class ProposalTests(WorldTestCase):
         self.assertEqual(self.propose(closed, status=409)["code"], "OFFER_NOT_AVAILABLE")
         self.propose(trainee=self.other_trainee, status=404)
         self.host_organization.agreement_status = "INACTIVE"
-        self.host_organization.save()
+        save(self.host_organization)
         self.assertEqual(self.propose(status=409)["code"], "OFFER_NOT_AVAILABLE")
-        self.assertEqual(Proposal.objects.count(), 1)
+        self.assertEqual(rows(Proposal).count(), 1)
 
     def test_the_filter_only_narrows(self):
         self.propose()
-        Proposal.objects.create(
+        rows(Proposal).create(
             trainee=self.other_trainee, promoter_tutor=self.other_promoter_tutor, offer=self.offer
         )
 

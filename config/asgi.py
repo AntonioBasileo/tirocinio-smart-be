@@ -1,13 +1,10 @@
 """Entry point of the server: `uvicorn config.asgi:app`."""
 
-import os
+import logging.config
 
-import django
+from api.main import create_app
+from config import settings
 
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-# The API imports the models, which need Django to be ready.
-django.setup()
-
-from api.main import create_app  # noqa: E402
+logging.config.dictConfig(settings.LOGGING)
 
 app = create_app()

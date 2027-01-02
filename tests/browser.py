@@ -5,7 +5,7 @@ import json
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
 
-from django.utils.datastructures import CaseInsensitiveMapping
+from starlette.datastructures import Headers
 
 from config.asgi import app as application
 
@@ -36,7 +36,7 @@ def run_asgi(app, scope, messages):
 class Response:
     def __init__(self, status, headers, content, cookies):
         self.status_code = status
-        self.headers = CaseInsensitiveMapping(headers)
+        self.headers = Headers(headers)
         self.content = content
         self.cookies = cookies  # Only those set by this response.
 

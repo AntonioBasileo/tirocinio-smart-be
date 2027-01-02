@@ -10,16 +10,15 @@ import socket
 import threading
 import time
 from types import SimpleNamespace
-from unittest import mock
+from unittest import TestCase, mock
 
 import pymysql
-from django.db import OperationalError, connections
-from django.db.utils import ConnectionHandler
-from django.test import SimpleTestCase, TransactionTestCase
+from sqlalchemy.exc import OperationalError
 
-from config.database import mysql_database
+from config import settings
+from config.database import mysql_engine
 from tests.browser import Browser
-from tests.support import OAuthTestCase, make_user
+from tests.support import OAuthTestCase, make_user, reset_database
 from tirocinio_smart.services.common import health
 
 LIVE = "/health/live"
@@ -70,7 +69,7 @@ class ProbeTestMixin:
         return release, mocked
 
 
-class CacheTests(ProbeTestMixin, SimpleTestCase):
+class CacheTests(ProbeTestMixin, TestCase):
     def test_a_result_is_reused_for_five_seconds_then_checked_again(self):
         check, now = self.answers(True, False, True), self.clock()
         self.assertIs(asyncio.run(health.ready()), True)
@@ -133,13 +132,15 @@ class CacheTests(ProbeTestMixin, SimpleTestCase):
         self.assertEqual(check.call_count, 2)
 
     def test_the_times_fit_each_other(self):
-        self.assertEqual((health.NETWORK_TIMEOUT, health.DEADLINE, health.FRESH_FOR), (2, 2.5, 5))
+        self.assertEqual((health.DEADLINE, health.FRESH_FOR), (2.5, 5))  # Network: below.
 
 
-class RouteTests(ProbeTestMixin, SimpleTestCase):
+class RouteTests(ProbeTestMixin, TestCase):
     def test_live_answers_without_a_token_and_without_the_database(self):
         check = self.answers()
-        with mock.patch("api.auth._find_user") as find_user:
+        with mock.patch(
+            "tirocinio_smart.services.common.accounts.user_for_access_token"
+        ) as find_user:
             response = Browser().get(LIVE)
         self.assertEqual((response.status_code, response.content), (204, b""))
         self.assertEqual(response["Cache-Control"], "no-store")
@@ -152,11 +153,10 @@ class RouteTests(ProbeTestMixin, SimpleTestCase):
         self.assertEqual((response.status_code, response.content), (204, b""))
 
     def test_503_tells_nothing_of_the_database_in_the_answer_or_in_the_log(self):
-        broken = mock.MagicMock(vendor="sqlite")
-        broken.cursor.side_effect = OperationalError(2003, DETAIL)
-        fake = {"default": mock.Mock(copy=mock.Mock(return_value=broken))}
+        broken = mock.MagicMock()
+        broken.connect.side_effect = OperationalError("SELECT 1", {}, Exception(2003, DETAIL))
         with (
-            mock.patch.object(health, "connections", fake),
+            mock.patch.object(settings, "create_probe_engine", return_value=broken),
             self.assertLogs(level="DEBUG") as logs,
         ):
             response = Browser().get(READY)
@@ -167,14 +167,14 @@ class RouteTests(ProbeTestMixin, SimpleTestCase):
         for trace in ("zelinda", "db.internal", "Access denied", "2003", "Traceback"):
             self.assertNotIn(trace, written)
         self.assertIn("OperationalError", "\n".join(logs.output))
-        broken.close.assert_called_once_with()
+        broken.dispose.assert_called_once_with()
 
     def test_other_methods_are_refused_without_a_check(self):
         check = self.answers()
         for path in (LIVE, READY):
             for method in ("HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
                 with self.subTest(method=method, path=path):
-                    self.assertEqual(Browser().request(method, path).status_code, 401)
+                    self.assertEqual(Browser().request(method, path).status_code, 405)
         check.assert_not_called()
 
     def test_a_host_that_is_not_allowed_is_refused_without_a_check(self):
@@ -185,26 +185,23 @@ class RouteTests(ProbeTestMixin, SimpleTestCase):
                 self.assertEqual(response.status_code, 400)
         check.assert_not_called()
 
-    def test_similar_paths_stay_protected(self):
+    def test_similar_paths_are_not_probes(self):
         check = self.answers()
-        for path in (
-            "/health",
-            "/health/live/",
-            "/health/ready/",
-            "/Health/live",
-            "/health/READY",
-            "http://localhost//health/live",  # The path keeps the double slash.
-            "/health//ready",
-            "/api/health/live",
-            "/api/health/ready",
+        for path, status in (
+            ("/health", 404),
+            ("/health/live/", 307),
+            ("/health/ready/", 307),
+            ("/Health/live", 404),
+            ("/health/READY", 404),
+            ("http://localhost//health/live", 404),  # The path keeps the double slash.
+            ("/health//ready", 404),
+            ("/api/health/live", 404),
+            ("/api/health/ready", 404),
         ):
             with self.subTest(path=path):
-                self.assert_unauthenticated(Browser().get(path))
+                response = Browser().get(path)
+                self.assertEqual(response.status_code, status, response.content)
         check.assert_not_called()
-
-    def assert_unauthenticated(self, response):
-        self.assertEqual(response.status_code, 401, response.content)
-        self.assertEqual(response.json()["code"], "UNAUTHENTICATED")
 
 
 class TokenTests(ProbeTestMixin, OAuthTestCase):
@@ -227,12 +224,15 @@ class TokenTests(ProbeTestMixin, OAuthTestCase):
 
     def test_no_lookup_whatever_the_token_and_even_if_the_lookup_would_fail(self):
         headers = self.headers()
-        failing = OperationalError(DETAIL)
+        failing = RuntimeError(DETAIL)
         for ready, status in ((True, 204), (False, 503)):
             forget_checks()
             with (
                 mock.patch.object(health, "database_answers", return_value=ready),
-                mock.patch("api.auth._find_user", side_effect=failing) as find_user,
+                mock.patch(
+                    "tirocinio_smart.services.common.accounts.user_for_access_token",
+                    side_effect=failing,
+                ) as find_user,
             ):
                 for value in headers:
                     with self.subTest(ready=ready, header=value[:20]):
@@ -241,71 +241,79 @@ class TokenTests(ProbeTestMixin, OAuthTestCase):
                         self.assertEqual(Browser().get(READY, sent).status_code, status)
                 find_user.assert_not_called()
 
-    def test_other_methods_and_paths_still_look_the_token_up(self):
+    def test_other_methods_and_paths_run_no_probe(self):
         token = secrets.token_urlsafe(32)
         sent = {"authorization": f"Bearer {token}"}
-        for method, path in (
-            ("HEAD", LIVE),
-            ("POST", READY),
-            ("GET", LIVE + "/"),
-            ("GET", "/api/me"),
+        for method, path, status, looked_up in (
+            ("HEAD", LIVE, 405, False),
+            ("POST", READY, 405, False),
+            ("GET", LIVE + "/", 307, False),
+            ("GET", "/api/me", 401, True),
         ):
             with (
                 self.subTest(method=method, path=path),
-                mock.patch("api.auth._find_user", return_value=None) as find_user,
+                mock.patch(
+                    "tirocinio_smart.services.common.accounts.user_for_access_token",
+                    return_value=None,
+                ) as find_user,
             ):
-                self.assertEqual(Browser().request(method, path, headers=sent).status_code, 401)
-                find_user.assert_called_once_with(token)
+                response = Browser().request(method, path, headers=sent)
+                self.assertEqual(response.status_code, status)
+                if looked_up:
+                    find_user.assert_called_once_with(mock.ANY, token)
+                else:
+                    find_user.assert_not_called()
 
 
-class DatabaseCheckTests(TransactionTestCase):
-    """TransactionTestCase: the check reads the test database from its own thread."""
-
+class DatabaseCheckTests(TestCase):
     def setUp(self):
+        reset_database()
         forget_checks()
         self.addCleanup(forget_checks)
 
     def test_ready_with_the_database_of_the_tests(self):
         self.assertEqual(Browser().get(READY).status_code, 204)
 
-    def test_it_asks_with_a_connection_of_its_own_and_closes_it(self):
-        own = connections["default"].copy()
-        shared = mock.Mock(copy=mock.Mock(return_value=own))
+    def test_it_asks_with_an_engine_of_its_own_and_disposes_it(self):
+        own = settings.create_probe_engine()
         with (
-            mock.patch.object(health, "connections", {"default": shared}),
-            mock.patch.object(own, "close", wraps=own.close) as close,
+            mock.patch.object(settings, "create_probe_engine", return_value=own) as create,
+            mock.patch.object(own, "dispose", wraps=own.dispose) as dispose,
         ):
             self.assertIs(health.database_answers(), True)
-        shared.copy.assert_called_once_with()
-        close.assert_called_once_with()
+        create.assert_called_once_with()
+        dispose.assert_called_once_with()
 
 
-class MySqlTimeoutTests(SimpleTestCase):
-    # Django otherwise forbids `connect` on the wrappers. The ones here are built by the test, for
-    # a replaced driver or its own socket: the test database is not touched.
-    databases = {"default"}
+class MySqlTimeoutTests(TestCase):
+    """The engines of config.database, for a replaced driver or a socket of the test itself."""
 
-    def requests_connection(self, port):
-        """The connection of the requests, as config.settings declares it."""
-        entry = mysql_database("127.0.0.1", port, "unused", "unused", secrets.token_urlsafe(8))
-        handler = ConnectionHandler({"default": entry})
-        patcher = mock.patch.object(health, "connections", handler)
+    def engine(self, port, probe):
+        password = secrets.token_urlsafe(8)
+        engine = mysql_engine("127.0.0.1", port, "unused", "unused", password, probe=probe)
+        self.addCleanup(engine.dispose)
+        return engine
+
+    def probe_of(self, port):
+        patcher = mock.patch.object(
+            settings, "create_probe_engine", lambda: self.engine(port, probe=True)
+        )
         self.addCleanup(patcher.stop)
         patcher.start()
-        return handler["default"]
+
+    def driver_timeouts(self, connect):
+        return [connect.call_args.kwargs[name] for name in TIMEOUTS]
 
     def test_the_short_timeouts_are_of_the_check_only(self):
-        requests = self.requests_connection(1)
+        self.probe_of(1)
         refused = pymysql.err.OperationalError(2003, DETAIL)
-        with (
-            mock.patch("pymysql.connect", side_effect=refused) as connect,
-            self.assertLogs(health.logger) as logs,
-        ):
-            self.assertIs(health.database_answers(), False)
-        self.assertEqual([connect.call_args.kwargs[name] for name in TIMEOUTS], [2, 2, 2])
-        self.assertEqual(
-            [requests.settings_dict["OPTIONS"][name] for name in TIMEOUTS], [10, 30, 30]
-        )
+        with mock.patch("pymysql.connect", side_effect=refused) as connect:
+            with self.assertLogs(health.logger) as logs:
+                self.assertIs(health.database_answers(), False)
+            self.assertEqual(self.driver_timeouts(connect), [2, 2, 2])
+            with self.assertRaises(OperationalError):
+                self.engine(1, probe=False).connect()
+            self.assertEqual(self.driver_timeouts(connect), [10, 30, 30])
         self.assertNotIn("zelinda", "\n".join(logs.output))
 
     def test_a_server_that_never_answers_is_abandoned_and_the_socket_closed(self):
@@ -313,11 +321,8 @@ class MySqlTimeoutTests(SimpleTestCase):
             silent.bind(("127.0.0.1", 0))
             silent.listen()
             silent.settimeout(10)
-            self.requests_connection(silent.getsockname()[1])
-            with (
-                mock.patch.object(health, "NETWORK_TIMEOUT", 0.2),
-                self.assertLogs(health.logger),
-            ):
+            self.probe_of(silent.getsockname()[1])
+            with self.assertLogs(health.logger):
                 started = time.monotonic()
                 self.assertIs(health.database_answers(), False)
                 self.assertLess(time.monotonic() - started, 8)  # Well under the 10 and 30.

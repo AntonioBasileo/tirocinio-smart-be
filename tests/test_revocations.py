@@ -6,8 +6,12 @@ first check of the operation and its write. In the second case the revocation is
 transaction of the request, so the refusal undoes it too: only the writes of the operation count.
 """
 
+from contextlib import contextmanager
 from unittest import mock
 
+from sqlalchemy import select
+
+from tests.orm import before_lock, rows
 from tests.support import make_user
 from tests.world import WorldTestCase, entry_body, make_entry, make_trainee, offer_body
 from tirocinio_smart.models import (
@@ -18,6 +22,7 @@ from tirocinio_smart.models import (
     Proposal,
     RegisterEntry,
     Role,
+    User,
 )
 from tirocinio_smart.services import admin as admin_services
 from tirocinio_smart.services.common import accounts as accounts_services
@@ -25,23 +30,50 @@ from tirocinio_smart.services.common import catalog as catalog_services
 from tirocinio_smart.services.common import internships as internships_services
 
 CATALOG = (catalog_services, "lock_offer")
-HOST_TUTOR = (HostOrganization.objects, "select_for_update")
-INTERNSHIP = (Internship.objects, "select_for_update")
+HOST_TUTOR = (HostOrganization, None)
+INTERNSHIP = (Internship, None)
 AVAILABLE = (internships_services, "available_offer")
 
 
-def written():
-    """What the operations under test can change. Not the tutor of an offer nor of an
-    internship, which the hand-over itself moves."""
-    rows = [
-        list(model.objects.order_by("pk").values()) for model in (RegisterEntry, Feedback, Proposal)
+def written(session=None):
+    """What the operations under test can change, as `session` sees it. Not the tutor of an offer
+    nor of an internship, which the hand-over itself moves."""
+
+    def read(model, *names):
+        if session is None:
+            return rows(model).order_by("pk").values(*names)
+        names = names or [column.key for column in model.__table__.columns]
+        columns = select(*(getattr(model, name) for name in names)).order_by(model.pk)
+        return [dict(row._mapping) for row in session.execute(columns)]
+
+    return [
+        read(Offer, "id", "title", "status", "required_hours"),
+        *(read(model) for model in (RegisterEntry, Feedback, Proposal)),
+        read(Internship, "id", "status", "completed_at", "rejection_reason"),
     ]
-    offers = Offer.objects.order_by("pk").values("pk", "title", "status", "required_hours")
-    rows.insert(0, list(offers))
-    internships = Internship.objects.order_by("pk").values(
-        "pk", "status", "completed_at", "rejection_reason"
-    )
-    return [*rows, list(internships)]
+
+
+@contextmanager
+def at(hook, moment, after):
+    """`moment(session)` runs before, or after, what `hook` names: a function that takes the
+    session first, or the locking read of a model."""
+    target, name = hook
+    if name is None:
+        with before_lock(target, moment):
+            yield
+        return
+    real = getattr(target, name)
+
+    def wrapped(session, *args, **kwargs):
+        if not after:
+            moment(session)
+        found = real(session, *args, **kwargs)
+        if after:
+            moment(session)
+        return found
+
+    with mock.patch.object(target, name, side_effect=wrapped):
+        yield
 
 
 class RevocationTestCase(WorldTestCase):
@@ -60,19 +92,23 @@ class RevocationTestCase(WorldTestCase):
         )
         self.base = f"/api/internships/{self.active.id}"
 
-    def deactivate_the_host_tutor(self):
-        admin_services.deactivate(self.admin, str(self.host_tutor.id), None, self.colleague.id)
+    def deactivate_the_host_tutor(self, session):
+        admin = session.get(User, self.admin.id)
+        tutor = str(self.host_tutor.id)
+        admin_services.deactivate(session, admin, tutor, None, self.colleague.id)
 
-    def give_the_offer_away(self):
+    def give_the_offer_away(self, session):
         body = {name: getattr(self.offer, name) for name in ("title", "description", "status")}
         body |= {"required_hours": self.offer.required_hours}
         body |= {"hard_skills": [], "soft_skills": [], "location": None}
-        catalog_services.update_offer(self.admin, str(self.offer.id), self.colleague.id, body)
+        admin = session.get(User, self.admin.id)
+        offer = str(self.offer.id)
+        catalog_services.update_offer(session, admin, offer, self.colleague.id, body)
 
-    def deactivate_the_promoter_tutor(self):
-        admin_services.deactivate(
-            self.admin, str(self.promoter_tutor.id), self.other_promoter_tutor.id
-        )
+    def deactivate_the_promoter_tutor(self, session):
+        admin = session.get(User, self.admin.id)
+        tutor = str(self.promoter_tutor.id)
+        admin_services.deactivate(session, admin, tutor, self.other_promoter_tutor.id)
 
     # The actions: what the request is, and where the second moment is.
 
@@ -136,26 +172,16 @@ class RevocationTestCase(WorldTestCase):
     # The two moments.
 
     def assert_refused_and_nothing_written(self, user, request, hook, revoke, after=False):
-        target, name = hook
-        real = getattr(target, name)
         seen = []
 
-        def revocation():
+        def revocation(session):
             if not seen:
                 seen.append(None)  # Also stops the recursion: the revocation locks too.
-                revoke()
-                seen[0] = written()
-
-        def meanwhile(*args, **kwargs):
-            if not after:
-                revocation()
-            found = real(*args, **kwargs)
-            if after:
-                revocation()
-            return found
+                revoke(session)
+                seen[0] = written(session)
 
         self.bearer(user)
-        with mock.patch.object(target, name, side_effect=meanwhile):
+        with at(hook, revocation, after):
             response = self.call(user, *request)
         self.assertEqual(len(seen), 1, "the revocation never happened")
         # A new offer has nothing to hide: the tutor is told they may not.

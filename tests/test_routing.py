@@ -1,10 +1,8 @@
 """The endpoints are split by role, each in its file, and each one declares who may call it."""
 
-from django.core.exceptions import ImproperlyConfigured
-
 from api.main import create_app
 from api.routes import ROUTERS, admin, common, host_tutor, promoter_tutor, trainee
-from api.security import roles_allowed
+from api.security import ConfigurationError, roles_allowed
 from tests.browser import Browser
 from tests.test_access import MATRIX, A, C, P, S
 from tests.test_api import EXPECTED_PUBLIC
@@ -40,7 +38,7 @@ class NewEndpointTests(WorldTestCase):
             path = f"/new-of-{role.lower()}"
             module.router.add_api_route(path, lambda: None, methods=["GET"])
             try:
-                with self.subTest(role=role), self.assertRaises(ImproperlyConfigured):
+                with self.subTest(role=role), self.assertRaises(ConfigurationError):
                     create_app()
             finally:
                 del module.router.routes[before:]
@@ -50,8 +48,9 @@ class NewEndpointTests(WorldTestCase):
         for role, module in BY_ROLE.items():
             path = f"/new-of-{role.lower()}"
             before = len(module.router.routes)
-            endpoint = roles_allowed(role)(lambda: {"ok": True})
-            module.router.add_api_route(path, endpoint, methods=["GET"])
+            module.router.add_api_route(
+                path, lambda: {"ok": True}, methods=["GET"], dependencies=[roles_allowed(role)]
+            )
             try:
                 app = create_app()
                 with self.subTest(role=role, caller=None):

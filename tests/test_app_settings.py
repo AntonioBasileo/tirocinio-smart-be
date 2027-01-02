@@ -2,11 +2,14 @@
 
 from unittest import mock
 
-from django.db.models import QuerySet
+from sqlalchemy import insert
 
 from tests.browser import Browser
+from tests.orm import before_lock, rows
+from tests.support import save
 from tests.world import WorldTestCase, app_settings_body, make_entry, set_rules
 from tirocinio_smart.models import AppSettings, Feedback, Internship, Proposal
+from tirocinio_smart.services.common import accounts
 
 PATH = "/api/settings/app"
 PUBLIC = "/api/app-config"
@@ -20,7 +23,7 @@ class ReadingTests(WorldTestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         self.assertEqual(response.json(), {name: defaults[name] for name in ("features", "rules")})
         self.assertEqual(self.ok(self.admin, "GET", PATH), defaults)
-        self.assertFalse(AppSettings.objects.exists())  # Reading creates nothing.
+        self.assertFalse(rows(AppSettings).exists())  # Reading creates nothing.
 
     def test_a_token_that_is_not_valid_is_not_even_read(self):
         for value in ("Bearer nonsense", "Bearer ", "Basic eDp5", "nonsense"):
@@ -32,7 +35,9 @@ class ReadingTests(WorldTestCase):
 
     def test_the_token_is_not_looked_up(self):
         headers = self.bearer(self.admin)
-        with mock.patch("api.auth._find_user", return_value=self.admin) as lookup:
+        with mock.patch.object(
+            accounts, "user_for_access_token", return_value=self.admin
+        ) as lookup:
             self.assertEqual(Browser().get(PUBLIC, headers).status_code, 200)
             lookup.assert_not_called()
             self.assertEqual(Browser().get(PATH, headers).status_code, 200)
@@ -42,7 +47,7 @@ class ReadingTests(WorldTestCase):
         for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             self.refused(user, "GET", PATH, 403, "FORBIDDEN")
             self.refused(user, "PUT", PATH, 403, "FORBIDDEN", app_settings_body(feedback=False))
-        self.assertFalse(AppSettings.objects.exists())
+        self.assertFalse(rows(AppSettings).exists())
 
 
 class WritingTests(WorldTestCase):
@@ -83,17 +88,16 @@ class WritingTests(WorldTestCase):
         self.assertEqual(now, app_settings_body(2, registerMaxHoursPerDay=8))
 
     def test_two_administrators_saving_at_once(self):
-        real = QuerySet.select_for_update
         done = []
 
-        def meanwhile(queryset, *args, **kwargs):
-            if queryset.model is AppSettings and not done:
-                done.append(True)  # Stops the recursion: the other save locks too.
-                set_rules(register_max_hours_per_day=3, version=2)
-            return real(queryset, *args, **kwargs)
+        def meanwhile(session):
+            if not done:
+                done.append(True)
+                other = insert(AppSettings).values(id=1, register_max_hours_per_day=3, version=2)
+                session.execute(other)
 
         self.bearer(self.admin)
-        with mock.patch.object(QuerySet, "select_for_update", autospec=True, side_effect=meanwhile):
+        with before_lock(AppSettings, meanwhile):
             answer = self.put(app_settings_body(registerMaxHoursPerDay=8), 409)
         self.assertEqual((done, answer["code"]), ([True], "SETTINGS_CHANGED"))
 
@@ -102,7 +106,7 @@ class WritingTests(WorldTestCase):
         self.assertEqual(answer["code"], "VALIDATION_ERROR", answer)
         if field:
             self.assertEqual([e["field"] for e in answer["errors"]], [field], answer)
-        self.assertFalse(AppSettings.objects.exists())
+        self.assertFalse(rows(AppSettings).exists())
 
     def test_every_property_is_mandatory(self):
         full = app_settings_body(feedback=False)
@@ -165,7 +169,7 @@ class FeatureTests(WorldTestCase):
 
     def test_each_switch_closes_its_own_endpoints_only(self):
         for off in ("feedback", "proposals", "recommendations"):
-            AppSettings.objects.all().delete()
+            rows(AppSettings).all().delete()
             set_rules(**{off: False})
             for feature, user, method, path, body, status in self.calls():
                 with self.subTest(off=off, feature=feature, method=method, role=user.role):
@@ -197,22 +201,22 @@ class FeatureTests(WorldTestCase):
         self.ok(self.admin, "PUT", PATH, body)
         self.refused(self.host_tutor, "GET", self.feedback, 403, "FEATURE_DISABLED")
         self.refused(self.trainee, "GET", "/api/proposals", 403, "FEATURE_DISABLED")
-        self.assertEqual((Feedback.objects.count(), Proposal.objects.count()), (1, 1))
+        self.assertEqual((rows(Feedback).count(), rows(Proposal).count()), (1, 1))
         self.ok(self.admin, "PUT", PATH, app_settings_body(2))
         (seen,) = self.ok(self.host_tutor, "GET", self.feedback)
         self.assertEqual(seen["text"], "Bravo")
         self.assertEqual(len(self.ok(self.trainee, "GET", "/api/proposals")), 1)
 
     def test_erasing_a_trainee_takes_the_hidden_data_too(self):
-        Feedback.objects.create(internship=self.active, author=self.host_tutor, text="ok")
-        Proposal.objects.create(
+        rows(Feedback).create(internship=self.active, author=self.host_tutor, text="ok")
+        rows(Proposal).create(
             trainee=self.trainee, promoter_tutor=self.promoter_tutor, offer=self.offer
         )
         make_entry(self.active)
         self.active.status = "COMPLETED"
-        self.active.save()
+        save(self.active)
         set_rules(feedback=False, proposals=False)
         path = f"/api/users/{self.trainee.id}/erase"
         self.ok(self.admin, "POST", path, {"confirmEmail": self.trainee.email}, 204)
         for model in (Feedback, Proposal, Internship):
-            self.assertFalse(model.objects.exists(), model.__name__)
+            self.assertFalse(rows(model).exists(), model.__name__)

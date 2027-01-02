@@ -1,7 +1,7 @@
 """An administrator stops an active internship (contract §7, decision of the user)."""
 
-from unittest import mock
-
+from tests.orm import failing_insert, reload, rows
+from tests.support import save
 from tests.world import (
     WorldTestCase,
     entry_body,
@@ -48,7 +48,7 @@ class InterruptTests(InterruptionTestCase):
     def test_only_an_administrator(self):
         for user in (self.trainee, self.promoter_tutor, self.host_tutor):
             self.refused(user, "POST", self.base + "/interrupt", 403, "FORBIDDEN", {"reason": "no"})
-        self.active.refresh_from_db()
+        reload(self.active)
         self.assertEqual(self.active.status, "ACTIVE")
 
     def test_the_reason_is_required(self):
@@ -58,7 +58,7 @@ class InterruptTests(InterruptionTestCase):
                 self.refused(
                     self.admin, "POST", path, 422, "VALIDATION_ERROR", body, field="reason"
                 )
-        self.assertFalse(Notification.objects.exists())
+        self.assertFalse(rows(Notification).exists())
         self.interrupt("x" * 1000)
 
     def test_only_an_active_internship(self):
@@ -70,7 +70,7 @@ class InterruptTests(InterruptionTestCase):
             "COMPLETED",
         ):
             self.active.status = status
-            self.active.save()
+            save(self.active)
             with self.subTest(status=status):
                 self.refused(
                     self.admin,
@@ -80,7 +80,7 @@ class InterruptTests(InterruptionTestCase):
                     "INTERNSHIP_NOT_ACTIVE",
                     {"reason": "no"},
                 )
-        self.assertFalse(Notification.objects.exists())
+        self.assertFalse(rows(Notification).exists())
 
     def test_it_cannot_be_repeated_or_undone(self):
         self.interrupt()
@@ -91,7 +91,7 @@ class InterruptTests(InterruptionTestCase):
             self.refused(user, "POST", self.base + "/approve", 409, "INTERNSHIP_STATE_INVALID")
         self.refused(self.trainee, "POST", self.base + "/cancel", 409, "INTERNSHIP_STATE_INVALID")
         self.assertEqual(self.ok(self.admin, "GET", self.base)["interruptionReason"], REASON)
-        self.assertEqual(Notification.objects.count(), 1)
+        self.assertEqual(rows(Notification).count(), 1)
 
     def test_only_the_trainee_is_told(self):
         self.interrupt()
@@ -110,14 +110,11 @@ class InterruptTests(InterruptionTestCase):
 
     def test_all_or_nothing(self):
         with (
-            mock.patch(
-                "tirocinio_smart.services.admin.Notification.objects.create",
-                side_effect=RuntimeError,
-            ),
+            failing_insert(Notification),
             self.assertLogs("api.main", "ERROR"),
         ):
             self.ok(self.admin, "POST", self.base + "/interrupt", {"reason": "no"}, 500)
-        self.active.refresh_from_db()
+        reload(self.active)
         self.assertEqual((self.active.status, self.active.interrupted_at), ("ACTIVE", None))
 
 
@@ -126,7 +123,7 @@ class AfterInterruptionTests(InterruptionTestCase):
         super().setUp()
         self.entry = make_entry(self.active, 9, 11)
         self.approved = make_entry(self.active, 12, 14, status="APPROVED")
-        Feedback.objects.create(internship=self.active, author=self.host_tutor, text="Prima")
+        rows(Feedback).create(internship=self.active, author=self.host_tutor, text="Prima")
         self.interrupt()
 
     def test_the_register_is_read_only(self):
@@ -158,7 +155,7 @@ class AfterInterruptionTests(InterruptionTestCase):
         ):
             with self.subTest(method=method, path=path):
                 self.refused(user, method, path, 409, "INTERNSHIP_NOT_ACTIVE", body)
-        self.assertEqual(RegisterEntry.objects.count(), 2)
+        self.assertEqual(rows(RegisterEntry).count(), 2)
 
     def test_no_new_feedback_but_the_old_one_stays(self):
         path = self.base + "/feedback"
@@ -207,17 +204,17 @@ class AfterInterruptionTests(InterruptionTestCase):
         with self.assertLogs("tirocinio_smart.services.admin", "WARNING"):
             self.ok(self.admin, "POST", path, {"confirmEmail": self.trainee.email}, 204)
         for model in (Internship, RegisterEntry, Feedback, Notification):
-            self.assertFalse(model.objects.exists(), model.__name__)
-        self.assertFalse(User.objects.filter(pk=self.trainee.pk).exists())
+            self.assertFalse(rows(model).exists(), model.__name__)
+        self.assertFalse(rows(User).filter(pk=self.trainee.pk).exists())
 
     def test_the_promoter_tutor_can_be_deactivated_and_history_stays(self):
         body = {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)}
         self.ok(self.admin, "POST", f"/api/users/{self.promoter_tutor.id}/deactivate", body)
-        self.active.refresh_from_db()
+        reload(self.active)
         self.assertEqual(self.active.promoter_tutor_id, self.promoter_tutor.pk)
         self.ok(self.other_promoter_tutor, "GET", self.register)
 
     def test_closing_the_offer_does_not_remove_it(self):
         self.ok(self.admin, "PUT", f"/api/offers/{self.offer.id}", offer_body(status="CLOSED"))
-        self.assertEqual(Internship.objects.get().status, "INTERRUPTED")
-        self.assertEqual(Notification.objects.count(), 1)
+        self.assertEqual(rows(Internship).get().status, "INTERRUPTED")
+        self.assertEqual(rows(Notification).count(), 1)

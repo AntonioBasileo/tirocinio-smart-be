@@ -12,9 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest import mock
-
-from django.test import SimpleTestCase
+from unittest import TestCase, mock
 
 from tests.child_processes import DISABLED, ON_A_COPY
 
@@ -32,32 +30,33 @@ DB_NAME={MARKER}-name
 DB_USER={MARKER}-user
 DB_PASSWORD={ODD}
 DB_SSL_CA={MARKER}-ca
-DJANGO_SECRET_KEY={MARKER}-key-{"x" * 40}
-DJANGO_EMAIL_HOST={MARKER}.invalid
-DJANGO_EMAIL_USER='{MARKER} #quoted ${{DB_NAME}}'
-DJANGO_EMAIL_PASSWORD={MARKER}-mail
-DJANGO_EMAIL_PORT=2525
+APP_FRONTEND_URL=https://{MARKER}.invalid
+APP_EMAIL_HOST={MARKER}.invalid
+APP_EMAIL_USER='{MARKER} #quoted ${{DB_NAME}}'
+APP_EMAIL_PASSWORD={MARKER}-mail
+APP_EMAIL_PORT=2525
 """
 REPORT = """\
 import json, os, config
-from django.conf import settings
-names = ("DB_", "DJANGO_")
+from config import settings
+names = ("DB_", "APP_")
 print(json.dumps({
     "from": config.__file__,
     "environ": {k: v for k, v in os.environ.items() if k.startswith(names)},
     "settings": repr({k: getattr(settings, k) for k in dir(settings) if k.isupper()}),
+    "url": settings.create_database_engine().url.render_as_string(hide_password=False),
 }))
 """
 
 
-class EnvFileTestCase(SimpleTestCase):
+class EnvFileTestCase(TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         base = Path(folder.name).resolve()
         self.project, self.elsewhere = base / "project", base / "elsewhere"
         self.elsewhere.mkdir()
-        for name in ("api", "config", "tirocinio_smart"):
+        for name in ("api", "config", "tirocinio_smart", "tests"):
             shutil.copytree(
                 ROOT / name, self.project / name, ignore=shutil.ignore_patterns("__pycache__")
             )
@@ -82,24 +81,30 @@ class EnvFileTestCase(SimpleTestCase):
         self.assertTrue(report["from"].startswith(str(self.project)), "not the copy")
         return report
 
-    def manage(self, *options, **env):
-        manage = str(self.project / "manage.py")
-        return self.run_python([manage, "shell", *options, "-c", REPORT], **env)
+    def python(self, code, **env):
+        code = f"import sys\nsys.path.insert(0, {str(self.project)!r})\n{code}\n"
+        return self.run_python(["-c", code + REPORT], **env)
 
 
 class LoadingTests(EnvFileTestCase):
-    def django_setup(self, **env):
-        code = f"import sys\nsys.path.insert(0, {str(self.project)!r})\nimport django\n"
-        env = {"DJANGO_SETTINGS_MODULE": "config.settings"} | env
-        return self.run_python(["-c", f"{code}django.setup()\n{REPORT}"], **env)
+    def settings(self, **env):
+        return self.python("import config.settings", **env)
+
+    def manage(self, **env):
+        # `check` builds the whole application, and connects to nothing.
+        manage = str(self.project / "manage.py")
+        return self.python(
+            f"import runpy\nsys.argv = [{manage!r}, 'check']\n"
+            f"runpy.run_path({manage!r}, run_name='__main__')",
+            **env,
+        )
 
     def asgi(self, **env):
-        code = f"import sys\nsys.path.insert(0, {str(self.project)!r})\nimport config.asgi\n"
-        return self.run_python(["-c", code + REPORT], **env)
+        return self.python("import config.asgi", **env)
 
     def entry_points(self, **env):
         for name, run in (
-            ("django.setup", self.django_setup),
+            ("config.settings", self.settings),
             ("manage.py", self.manage),
             ("config.asgi", self.asgi),
         ):
@@ -108,44 +113,39 @@ class LoadingTests(EnvFileTestCase):
 
     def test_read_from_any_folder_and_as_written(self):
         # A file with the same name where the command is launched is not the one of the project.
-        self.write("DJANGO_EMAIL_FROM=elsewhere@x.invalid\n", folder=self.elsewhere)
+        self.write("APP_EMAIL_FROM=elsewhere@x.invalid\n", folder=self.elsewhere)
         for report in self.entry_points():
             environ = report["environ"]
             self.assertEqual(environ["DB_USER"], f"{MARKER}-user")
             self.assertEqual(environ["DB_PASSWORD"], ODD)
-            self.assertEqual(environ["DJANGO_EMAIL_USER"], f"{MARKER} #quoted ${{DB_NAME}}")
-            self.assertEqual(environ["DJANGO_EMAIL_PASSWORD"], f"{MARKER}-mail")
-            self.assertNotIn("DJANGO_EMAIL_FROM", environ)
-            self.assertIn(f"{MARKER}-user", report["settings"])
+            self.assertEqual(environ["APP_EMAIL_USER"], f"{MARKER} #quoted ${{DB_NAME}}")
+            self.assertEqual(environ["APP_EMAIL_PASSWORD"], f"{MARKER}-mail")
+            self.assertNotIn("APP_EMAIL_FROM", environ)
+            self.assertIn(f"{MARKER}-user", report["url"])
             # The variables of the mail, left in an old file, do nothing.
             self.assertNotIn(f"{MARKER}-mail", report["settings"])
 
     def test_a_file_named_env_is_ignored(self):
         for folder in (self.project, self.elsewhere):
-            self.write("DJANGO_EMAIL_FROM=dotenv@x.invalid\n", folder=folder, name=".env")
+            self.write("APP_EMAIL_FROM=dotenv@x.invalid\n", folder=folder, name=".env")
         for report in self.entry_points():
-            self.assertNotIn("DJANGO_EMAIL_FROM", report["environ"])
+            self.assertNotIn("APP_EMAIL_FROM", report["environ"])
 
     def test_the_environment_wins_also_when_empty(self):
-        for report in self.entry_points(DB_USER="from-environment", DJANGO_EMAIL_HOST=""):
+        for report in self.entry_points(DB_USER="from-environment", APP_EMAIL_HOST=""):
             environ = report["environ"]
             self.assertEqual(environ["DB_USER"], "from-environment")
-            self.assertEqual(environ["DJANGO_EMAIL_HOST"], "")
+            self.assertEqual(environ["APP_EMAIL_HOST"], "")
             self.assertEqual(environ["DB_NAME"], f"{MARKER}-name")
 
     def test_without_the_file(self):
         (self.project / NAME).unlink()
-        env = {
-            "DB_NAME": "n",
-            "DB_USER": "u",
-            "DB_PASSWORD": "p",
-            "DJANGO_SECRET_KEY": "s" * 50,
-        }
+        env = {"DB_NAME": "n", "DB_USER": "u", "DB_PASSWORD": "p"}
         for report in self.entry_points(**env):
-            self.assertEqual(report["environ"], env | {"DJANGO_SETTINGS_MODULE": "config.settings"})
+            self.assertEqual(report["environ"], env)
 
 
-class ChildProcessGuardTests(SimpleTestCase):
+class ChildProcessGuardTests(TestCase):
     """A child of the tests cannot be started if it could read the real file."""
 
     def start(self, **env):
@@ -174,20 +174,17 @@ class ChildProcessGuardTests(SimpleTestCase):
 
 
 class IsolationOfTheTestsTests(EnvFileTestCase):
-    def test_django_set_up_with_the_test_settings_does_not_read_the_file(self):
-        code = f"import sys\nsys.path.insert(0, {str(self.project)!r})\nimport django\n"
-        report = self.run_python(
-            ["-c", f"{code}django.setup()\n{REPORT}"],
-            DJANGO_SETTINGS_MODULE="config.test_settings",
-        )
-        self.assert_nothing_of_the_file(report)
+    def test_the_test_settings_do_not_read_the_file(self):
+        self.assert_nothing_of_the_file(self.python("import config.test_settings"))
 
     def assert_nothing_of_the_file(self, report):
         self.assertNotIn(MARKER, json.dumps(report["environ"]))
         self.assertNotIn(MARKER, report["settings"])
+        self.assertTrue(report["url"].startswith("sqlite:///"))
 
     def test_the_command_of_the_suite_does_not_read_the_file(self):
-        self.assert_nothing_of_the_file(self.manage("--settings=config.test_settings"))
+        # The package of the tests is what `unittest discover -t .` imports first.
+        self.assert_nothing_of_the_file(self.python("import tests"))
 
     def test_git_ignores_the_file(self):
         self.assertIn(f"/{NAME}", (ROOT / ".gitignore").read_text().splitlines())

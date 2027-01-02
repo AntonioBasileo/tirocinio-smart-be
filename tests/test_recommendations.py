@@ -6,7 +6,8 @@
 from uuid import uuid4
 
 from tests.browser import Browser
-from tests.support import OAuthTestCase, make_host_organization, make_user
+from tests.orm import rows
+from tests.support import OAuthTestCase, make_host_organization, make_user, save
 from tirocinio_smart.models import Internship, Offer, Role, TraineeProfile, User
 
 MINE = "/api/me/recommendations"
@@ -23,7 +24,7 @@ class RecommendationsTests(OAuthTestCase):
         self.trainee = make_user()
         self.promoter_tutor = make_user("prof@ente.test", Role.PROMOTER_TUTOR)
         self.other = make_user("other@ente.test", Role.PROMOTER_TUTOR)
-        self.profile = TraineeProfile.objects.create(
+        self.profile = rows(TraineeProfile).create(
             user=self.trainee,
             trainee_code="0512100001",
             promoter_tutor=self.promoter_tutor,
@@ -82,14 +83,14 @@ class RecommendationsTests(OAuthTestCase):
         former, new = self.bearer(self.promoter_tutor), self.bearer(self.other)
         # A past internship followed by the former promoter_tutor gives no access.
         host_organization = make_host_organization()
-        offer = Offer.objects.create(
+        offer = rows(Offer).create(
             host_organization=host_organization,
             host_tutor=host_organization.host_tutor,
             title="t",
             description="d",
             required_hours=300,
         )
-        Internship.objects.create(
+        rows(Internship).create(
             trainee=self.trainee,
             promoter_tutor=self.promoter_tutor,
             offer=offer,
@@ -98,13 +99,13 @@ class RecommendationsTests(OAuthTestCase):
         )
         self.assert_unavailable(self.get(of_trainee(self.trainee.id), former))
         self.profile.promoter_tutor = self.other
-        self.profile.save()
+        save(self.profile)
         self.assert_problem(self.get(of_trainee(self.trainee.id), former), 404, "NOT_FOUND")
         self.assert_unavailable(self.get(of_trainee(self.trainee.id), new))
 
     def test_profile_without_a_promoter_tutor(self):
         self.profile.promoter_tutor = None
-        self.profile.save()
+        save(self.profile)
         response = self.get(of_trainee(self.trainee.id), self.bearer(self.promoter_tutor))
         self.assert_problem(response, 404, "NOT_FOUND")
 
@@ -128,7 +129,7 @@ class RecommendationsTests(OAuthTestCase):
 
     def test_a_deactivated_promoter_tutor_is_out(self):
         headers = self.bearer(self.promoter_tutor)
-        User.objects.filter(pk=self.promoter_tutor.pk).update(status=User.Status.DISABLED)
+        rows(User).filter(pk=self.promoter_tutor.pk).update(status=User.Status.DISABLED)
         self.assertEqual(self.get(of_trainee(self.trainee.id), headers).status_code, 401)
 
     def test_read_only(self):

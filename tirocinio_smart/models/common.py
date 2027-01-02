@@ -1,96 +1,134 @@
 """Models used by more than one role, or public."""
 
 import uuid
+from datetime import UTC, date, datetime, time
+from enum import StrEnum
 from typing import Any
 
-from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
-from django.core.validators import URLValidator
-from django.db import models, transaction
-from django.db.models import F, Q
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    Time,
+    UniqueConstraint,
+    Update,
+    Uuid,
+    event,
+    inspect,
+)
+from sqlalchemy.dialects import mysql
+from sqlalchemy.orm import (
+    Mapped,
+    ORMExecuteState,
+    declared_attr,
+    mapped_column,
+    relationship,
+    synonym,
+)
+from sqlalchemy.types import TypeDecorator
+
+from tirocinio_smart import clock, passwords
+from tirocinio_smart.db import AppSession, Base
 
 
-class Role(models.TextChoices):
+class UTCDateTime(TypeDecorator):
+    """Aware datetimes in the code, UTC without an offset in the database."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect: Any) -> Any:
+        if dialect.name == "mysql":
+            return dialect.type_descriptor(mysql.DATETIME(fsp=6))
+        return dialect.type_descriptor(DateTime())
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return None if value is None else value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return None if value is None else value.replace(tzinfo=UTC)
+
+
+Id = Uuid(native_uuid=False)  # CHAR(32).
+LongText = Text().with_variant(mysql.LONGTEXT(), "mysql")
+Unsigned = Integer().with_variant(mysql.INTEGER(unsigned=True), "mysql")
+SmallUnsigned = SmallInteger().with_variant(mysql.SMALLINT(unsigned=True), "mysql")
+PreciseTime = Time().with_variant(mysql.TIME(fsp=6), "mysql")
+
+
+class Role(StrEnum):
     TRAINEE = "TRAINEE"
     PROMOTER_TUTOR = "PROMOTER_TUTOR"
     HOST_TUTOR = "HOST_TUTOR"
     ADMIN = "ADMIN"
 
 
-class UUIDModel(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+class UUIDModel(Base):
+    __abstract__ = True
 
-    class Meta:
-        abstract = True
+    id: Mapped[uuid.UUID] = mapped_column(Id, primary_key=True, default=uuid.uuid4)
 
-
-class UserQuerySet(models.QuerySet):
-    def update(self, **fields: Any) -> int:
-        """A new status or password ends the sign-ins and the tokens here too."""
-        if {"status", "password"} & fields.keys():
-            fields.setdefault("session_epoch", F("session_epoch") + 1)
-        return super().update(**fields)
+    @declared_attr
+    def pk(cls) -> Mapped[uuid.UUID]:
+        return synonym("id")
 
 
-class UserManager(BaseUserManager.from_queryset(UserQuerySet)):
-    use_in_migrations = True
-
-    def create_user(self, email: str, password: str | None = None, **fields: Any) -> User:
-        if not email:
-            raise ValueError("The email is required")
-        user = self.model(email=email.strip().lower(), **fields)
-        user.set_password(password)  # None gives an unusable password.
-        user.save(using=self._db)
-        return user
-
-    def create_superuser(self, email: str, password: str, **fields: Any) -> User:
-        """Used by `manage.py createsuperuser` to create the first administrator."""
-        fields |= {"role": Role.ADMIN, "status": User.Status.ACTIVE, "is_superuser": True}
-        return self.create_user(email, password, **fields)
-
-    def get_by_natural_key(self, username: str | None) -> User:
-        return self.get(email=(username or "").strip().lower())
-
-
-class User(UUIDModel, AbstractBaseUser):
-    class Status(models.TextChoices):
+class User(UUIDModel):
+    class Status(StrEnum):
         ACTIVE = "ACTIVE"
         DISABLED = "DISABLED"  # Deactivated by an administrator (tirocinio_smart.services.admin).
 
-    email = models.EmailField(unique=True)
-    first_name = models.CharField(max_length=100)
-    last_name = models.CharField(max_length=100)
-    role = models.CharField(max_length=16, choices=Role)
-    # Of a host tutor, and it never changes. Null for the other roles.
-    host_organization = models.ForeignKey(
-        "HostOrganization",
-        null=True,
-        blank=True,
-        on_delete=models.PROTECT,
-        related_name="tutors",
+    __tablename__ = "tirocinio_smart_user"
+    __table_args__ = (
+        CheckConstraint(
+            "(role = 'HOST_TUTOR' AND host_organization_id IS NOT NULL) OR "
+            "(role <> 'HOST_TUTOR' AND host_organization_id IS NULL)",
+            name="only_host_tutors_have_an_organization",
+        ),
     )
-    # Set by createsuperuser. Access follows the role: there are no Django groups nor permissions,
-    # so no PermissionsMixin and no tables linking the users to them.
-    is_superuser = models.BooleanField(default=False)
-    status = models.CharField(max_length=16, choices=Status, default=Status.ACTIVE)
+
+    password: Mapped[str] = mapped_column(String(128), default=passwords.UNUSABLE)
+    last_login: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    first_name: Mapped[str] = mapped_column(String(100))
+    last_name: Mapped[str] = mapped_column(String(100))
+    role: Mapped[str] = mapped_column(String(16))
+    # Of a host tutor, and it never changes. Null for the other roles. No ON DELETE: MySQL does
+    # not allow it on a column of a CHECK constraint, and deleting must be refused anyway.
+    host_organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_hostorganization.id"), index=True
+    )
+    # Set by createsuperuser. Access follows the role.
+    is_superuser: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(16), default=Status.ACTIVE)
     # Every sign-in, code and token records it: raising it ends them (services.common.accounts).
-    session_epoch = models.PositiveIntegerField(default=0, editable=False)
+    session_epoch: Mapped[int] = mapped_column(Unsigned, default=0)
     # Set while the password is a temporary one given by an administrator, null once its owner has
     # chosen it (services.common.temporary_passwords).
-    temporary_password_expires_at = models.DateTimeField(null=True, blank=True, editable=False)
+    temporary_password_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
-    objects = UserManager()
+    host_organization: Mapped[HostOrganization | None] = relationship()
+    trainee_profile: Mapped[TraineeProfile | None] = relationship(
+        back_populates="user",
+        foreign_keys="TraineeProfile.user_id",
+        passive_deletes="all",  # The database deletes it with the user.
+    )
 
-    USERNAME_FIELD = "email"
-    REQUIRED_FIELDS = ["first_name", "last_name"]
+    def set_password(self, raw: str | None) -> None:
+        """A new password is no longer a temporary one. None gives an unusable password."""
+        self.password = passwords.hash_password(raw)
+        self.temporary_password_expires_at = None
 
-    class Meta:
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(role=Role.HOST_TUTOR, host_organization__isnull=False)
-                | Q(~Q(role=Role.HOST_TUTOR), host_organization__isnull=True),
-                name="only_host_tutors_have_an_organization",
-            )
-        ]
+    def check_password(self, raw: str) -> bool:
+        return passwords.check_password(raw, self.password)
 
     @property
     def is_active(self) -> bool:
@@ -105,182 +143,174 @@ class User(UUIDModel, AbstractBaseUser):
         """Whether the user may have cookies, codes and tokens."""
         return self.is_active and not self.must_change_password
 
-    @classmethod
-    def from_db(cls, db: str | None, field_names: Any, values: Any) -> User:
-        user = super().from_db(db, field_names, values)
-        user._stored_password = user.__dict__.get("password")
-        return user
 
-    def refresh_from_db(self, using: str | None = None, fields: Any = None, **kwargs: Any) -> None:
-        """Also how Django reads a deferred field."""
-        fields = None if fields is None else list(fields)
-        super().refresh_from_db(using, fields, **kwargs)
-        if fields is None or "password" in fields:
-            self._stored_password = self.__dict__.get("password")
+@event.listens_for(User, "before_insert")
+@event.listens_for(User, "before_update")
+def _normalize_email(_mapper: Any, _connection: Any, user: User) -> None:
+    user.email = user.email.strip().lower()
 
-    def save(self, *args: Any, **kwargs: Any) -> None:
-        """A deactivation or a new password signs the user out everywhere. A new password is no
-        longer a temporary one."""
-        adding = self._state.adding
-        self.email = self.email.strip().lower()
-        # Set by set_password(), not by the upgrade of the hash at sign-in.
-        new_password = not adding and self._password is not None
-        ends_sign_ins = new_password or (not adding and not self.is_active)
-        if new_password:
-            self.temporary_password_expires_at = None
-            if (update_fields := kwargs.get("update_fields")) is not None:
-                kwargs["update_fields"] = {*update_fields, "temporary_password_expires_at"}
-        if not (adding or args or kwargs.get("update_fields") or kwargs.get("force_insert")):
-            # An instance read before a sign-out, or before a temporary password was given, must
-            # not write the old values back.
-            kept = {"session_epoch"}
-            if not new_password:
-                kept.add("temporary_password_expires_at")
-                # Unchanged since it was read, so maybe no longer the one in the database.
-                if self.__dict__.get("password") == getattr(self, "_stored_password", None):
-                    kept.add("password")
-            deferred = self.get_deferred_fields()
-            kwargs["update_fields"] = [
-                field.name
-                for field in self._meta.concrete_fields
-                if not field.primary_key
-                and field.name not in kept
-                and field.attname not in deferred
-            ]
-        with transaction.atomic():
-            super().save(*args, **kwargs)
-            written = kwargs.get("update_fields")
-            if written is None or "password" in written:
-                self._stored_password = self.__dict__.get("password")
-            if ends_sign_ins:
-                from tirocinio_smart.services.common.accounts import (
-                    sign_out_everywhere,  # It imports this module.
-                )
 
-                sign_out_everywhere(self)
+@event.listens_for(User, "before_update")
+def _end_sign_ins(_mapper: Any, _connection: Any, user: User) -> None:
+    """A new password or a deactivation ends every sign-in and token, also if the code that made
+    it forgot to call accounts.sign_out_everywhere."""
+    changed = inspect(user).attrs
+    new_password = changed.password.history.has_changes()
+    deactivated = changed.status.history.has_changes() and not user.is_active
+    if (new_password or deactivated) and not changed.session_epoch.history.has_changes():
+        user.session_epoch = User.session_epoch + 1
+
+
+@event.listens_for(AppSession, "do_orm_execute")
+def _end_sign_ins_of_bulk_updates(state: ORMExecuteState) -> None:
+    """The same for an UPDATE written without loading the users."""
+    statement = state.statement
+    if not (state.is_update and isinstance(statement, Update)):
+        return
+    if statement.entity_description.get("entity") is not User:
+        return
+    written = {getattr(column, "key", column) for column in statement._values or {}}
+    if written & {"status", "password"} and "session_epoch" not in written:
+        state.statement = statement.values(session_epoch=User.session_epoch + 1)
 
 
 class HostOrganization(UUIDModel):
-    class AgreementStatus(models.TextChoices):
+    class AgreementStatus(StrEnum):
         ACTIVE = "ACTIVE"
         INACTIVE = "INACTIVE"
 
-    name = models.CharField(max_length=200)
-    vat_number = models.CharField(max_length=20, unique=True)
-    city = models.CharField(max_length=100, null=True, blank=True)
-    website = models.URLField(
-        null=True, blank=True, validators=[URLValidator(schemes=["http", "https"])]
-    )
-    description = models.TextField(null=True, blank=True)
-    agreement_status = models.CharField(
-        max_length=16, choices=AgreementStatus, default=AgreementStatus.ACTIVE
-    )
+    __tablename__ = "tirocinio_smart_hostorganization"
+
+    name: Mapped[str] = mapped_column(String(200))
+    vat_number: Mapped[str] = mapped_column(String(20), unique=True)
+    city: Mapped[str | None] = mapped_column(String(100))
+    website: Mapped[str | None] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(LongText)
+    agreement_status: Mapped[str] = mapped_column(String(16), default=AgreementStatus.ACTIVE)
 
 
-class TraineeProfile(models.Model):
-    user = models.OneToOneField(
-        User, primary_key=True, on_delete=models.CASCADE, related_name="trainee_profile"
+class TraineeProfile(Base):
+    __tablename__ = "tirocinio_smart_traineeprofile"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), primary_key=True
     )
-    trainee_code = models.CharField(max_length=20, null=True, blank=True, unique=True)
-    hard_skills = models.JSONField(default=list, blank=True)
-    soft_skills = models.JSONField(default=list, blank=True)
-    promoter_tutor = models.ForeignKey(
-        User, null=True, blank=True, on_delete=models.PROTECT, related_name="followed_trainees"
+    pk: Mapped[uuid.UUID] = synonym("user_id")
+    trainee_code: Mapped[str | None] = mapped_column(String(20), unique=True)
+    hard_skills: Mapped[list[str]] = mapped_column(JSON, default=list)
+    soft_skills: Mapped[list[str]] = mapped_column(JSON, default=list)
+    promoter_tutor_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
     )
 
+    user: Mapped[User] = relationship(back_populates="trainee_profile", foreign_keys=[user_id])
+    promoter_tutor: Mapped[User | None] = relationship(foreign_keys=[promoter_tutor_id])
 
-class InternshipHoursSettings(models.Model):
+
+class InternshipHoursSettings(Base):
     """Single row (id=1) with the default hours of an offer."""
 
-    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
-    hours = models.PositiveIntegerField(default=300)
+    __tablename__ = "tirocinio_smart_internshiphourssettings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="hours_settings_single_row"),
+        CheckConstraint("hours > 0", name="default_hours_positive"),
+    )
 
-    class Meta:
-        constraints = [
-            models.CheckConstraint(condition=Q(id=1), name="hours_settings_single_row"),
-            models.CheckConstraint(condition=Q(hours__gt=0), name="default_hours_positive"),
-        ]
+    id: Mapped[int] = mapped_column(SmallUnsigned, primary_key=True, autoincrement=False, default=1)
+    hours: Mapped[int] = mapped_column(Unsigned, default=300)
 
 
-class AppSettings(models.Model):
+class AppSettings(Base):
     """Single row (id=1) with the rules and features of this installation. Without the row, the
     defaults apply."""
 
-    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
-    # Raised at every change: who saves names the version it has read.
-    version = models.PositiveIntegerField(default=1)
-    feedback = models.BooleanField(default=True)
-    proposals = models.BooleanField(default=True)
-    recommendations = models.BooleanField(default=True)
-    trainee_code_required = models.BooleanField(default=False)
-    register_max_hours_per_day = models.PositiveSmallIntegerField(null=True, blank=True)
-    register_weekends_allowed = models.BooleanField(default=True)
-    # Calendar days after the day worked within which it can be entered.
-    register_entry_deadline_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    __tablename__ = "tirocinio_smart_appsettings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="app_settings_single_row"),
+        CheckConstraint(
+            "register_max_hours_per_day IS NULL OR register_max_hours_per_day BETWEEN 1 AND 24",
+            name="max_hours_per_day_range",
+        ),
+        CheckConstraint(
+            "register_entry_deadline_days IS NULL OR "
+            "register_entry_deadline_days BETWEEN 0 AND 365",
+            name="entry_deadline_days_range",
+        ),
+    )
 
-    class Meta:
-        constraints = [
-            models.CheckConstraint(condition=Q(id=1), name="app_settings_single_row"),
-            models.CheckConstraint(
-                condition=Q(register_max_hours_per_day__isnull=True)
-                | Q(register_max_hours_per_day__range=(1, 24)),
-                name="max_hours_per_day_range",
-            ),
-            models.CheckConstraint(
-                condition=Q(register_entry_deadline_days__isnull=True)
-                | Q(register_entry_deadline_days__range=(0, 365)),
-                name="entry_deadline_days_range",
-            ),
-        ]
+    id: Mapped[int] = mapped_column(SmallUnsigned, primary_key=True, autoincrement=False, default=1)
+    # Raised at every change: who saves names the version it has read.
+    version: Mapped[int] = mapped_column(Unsigned, default=1)
+    feedback: Mapped[bool] = mapped_column(Boolean, default=True)
+    proposals: Mapped[bool] = mapped_column(Boolean, default=True)
+    recommendations: Mapped[bool] = mapped_column(Boolean, default=True)
+    trainee_code_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    register_max_hours_per_day: Mapped[int | None] = mapped_column(SmallUnsigned)
+    register_weekends_allowed: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Calendar days after the day worked within which it can be entered.
+    register_entry_deadline_days: Mapped[int | None] = mapped_column(SmallUnsigned)
 
 
 class Offer(UUIDModel):
-    class Status(models.TextChoices):
+    class Status(StrEnum):
         OPEN = "OPEN"
         CLOSED = "CLOSED"
 
-    host_organization = models.ForeignKey(
-        HostOrganization, on_delete=models.PROTECT, related_name="offers"
+    __tablename__ = "tirocinio_smart_offer"
+    __table_args__ = (CheckConstraint("required_hours > 0", name="offer_hours_positive"),)
+
+    host_organization_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_hostorganization.id"), index=True
     )
     # Who follows the trainees of the offer: an active host tutor of its organization. Only they,
     # among the host tutors, see its requests and internships.
-    host_tutor = models.ForeignKey(User, on_delete=models.PROTECT, related_name="tutored_offers")
-    title = models.CharField(max_length=200)
-    description = models.TextField()
-    required_hours = models.PositiveIntegerField()
-    hard_skills = models.JSONField(default=list, blank=True)
-    soft_skills = models.JSONField(default=list, blank=True)
-    location = models.CharField(max_length=200, null=True, blank=True)
-    status = models.CharField(max_length=16, choices=Status, default=Status.OPEN)
+    host_tutor_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(LongText)
+    required_hours: Mapped[int] = mapped_column(Unsigned)
+    hard_skills: Mapped[list[str]] = mapped_column(JSON, default=list)
+    soft_skills: Mapped[list[str]] = mapped_column(JSON, default=list)
+    location: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(16), default=Status.OPEN)
     # The skills, one per line, for the search: searching the JSON lists would tell accents apart,
-    # unlike every other search, and would match their punctuation. Maintained by save(), so never
-    # change the skills through QuerySet.update().
-    skills_search = models.TextField(blank=True, default="", editable=False)
+    # unlike every other search, and would match their punctuation. Maintained when the offer is
+    # saved, so never change the skills with an UPDATE statement.
+    skills_search: Mapped[str] = mapped_column(LongText, default="")
 
-    class Meta:
-        constraints = [
-            models.CheckConstraint(condition=Q(required_hours__gt=0), name="offer_hours_positive")
-        ]
+    host_organization: Mapped[HostOrganization] = relationship()
+    host_tutor: Mapped[User] = relationship()
 
-    def save(self, *args: Any, **kwargs: Any) -> None:
-        self.skills_search = "\n".join([*self.hard_skills, *self.soft_skills])
-        if (update_fields := kwargs.get("update_fields")) is not None:
-            kwargs["update_fields"] = {*update_fields, "skills_search"}
-        super().save(*args, **kwargs)
+
+@event.listens_for(Offer, "before_insert")
+@event.listens_for(Offer, "before_update")
+def _fill_skills_search(_mapper: Any, _connection: Any, offer: Offer) -> None:
+    offer.skills_search = "\n".join([*offer.hard_skills, *offer.soft_skills])
 
 
 class Proposal(UUIDModel):
-    trainee = models.ForeignKey(User, on_delete=models.PROTECT, related_name="received_proposals")
-    promoter_tutor = models.ForeignKey(
-        User, on_delete=models.PROTECT, related_name="sent_proposals"
+    __tablename__ = "tirocinio_smart_proposal"
+
+    trainee_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
     )
-    offer = models.ForeignKey(Offer, on_delete=models.PROTECT, related_name="proposals")
-    message = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    promoter_tutor_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
+    )
+    offer_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_offer.id"), index=True
+    )
+    message: Mapped[str | None] = mapped_column(LongText)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: clock.now())
+
+    trainee: Mapped[User] = relationship(foreign_keys=[trainee_id])
+    promoter_tutor: Mapped[User] = relationship(foreign_keys=[promoter_tutor_id])
+    offer: Mapped[Offer] = relationship()
 
 
 class Internship(UUIDModel):
-    class Status(models.TextChoices):
+    class Status(StrEnum):
         PENDING_HOST = "PENDING_HOST"  # Waiting for the host tutor of the offer.
         PENDING_PROMOTER = "PENDING_PROMOTER"  # Accepted, waiting to be activated.
         ACTIVE = "ACTIVE"
@@ -289,71 +319,86 @@ class Internship(UUIDModel):
         COMPLETED = "COMPLETED"
         INTERRUPTED = "INTERRUPTED"  # Stopped by an administrator while active.
 
-    class RejectedBy(models.TextChoices):
+    class RejectedBy(StrEnum):
         PROMOTER = "PROMOTER"
         HOST = "HOST"
 
     OPEN_STATUSES = (Status.PENDING_HOST, Status.PENDING_PROMOTER, Status.ACTIVE)
 
-    trainee = models.ForeignKey(User, on_delete=models.PROTECT, related_name="internships")
+    __tablename__ = "tirocinio_smart_internship"
+
+    trainee_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
+    )
     # Who the request was sent to: history, never a permission. "The promoter tutor of the
     # trainee" is always TraineeProfile.promoter_tutor.
-    promoter_tutor = models.ForeignKey(
-        User, on_delete=models.PROTECT, related_name="supervised_internships"
+    promoter_tutor_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
     )
-    offer = models.ForeignKey(Offer, on_delete=models.PROTECT, related_name="internships")
-    status = models.CharField(max_length=20, choices=Status, default=Status.PENDING_HOST)
-    required_hours = models.PositiveIntegerField()  # Copied from the offer at request time.
-    requested_at = models.DateTimeField(auto_now_add=True)
-    started_at = models.DateTimeField(null=True, blank=True)
-    completed_at = models.DateTimeField(null=True, blank=True)  # Time of the final approval.
-    interrupted_at = models.DateTimeField(null=True, blank=True)
-    interruption_reason = models.TextField(null=True, blank=True)
-    rejection_reason = models.TextField(null=True, blank=True)
-    rejected_by = models.CharField(max_length=16, choices=RejectedBy, null=True, blank=True)
+    offer_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_offer.id"), index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default=Status.PENDING_HOST)
+    required_hours: Mapped[int] = mapped_column(Unsigned)  # Copied from the offer at request time.
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: clock.now())
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)  # The final approval.
+    interrupted_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    interruption_reason: Mapped[str | None] = mapped_column(LongText)
+    rejection_reason: Mapped[str | None] = mapped_column(LongText)
+    rejected_by: Mapped[str | None] = mapped_column(String(16))
     # Equals the trainee id while the internship is open: one open internship per trainee.
-    # Maintained by save(), so never change `status` through QuerySet.update().
-    open_trainee_id = models.UUIDField(null=True, unique=True, editable=False)
+    # Maintained when it is saved, so never change `status` with an UPDATE statement.
+    open_trainee_id: Mapped[uuid.UUID | None] = mapped_column(Id, unique=True)
 
-    def save(self, *args: Any, **kwargs: Any) -> None:
-        self.open_trainee_id = self.trainee_id if self.status in self.OPEN_STATUSES else None
-        if (update_fields := kwargs.get("update_fields")) is not None:
-            kwargs["update_fields"] = {*update_fields, "open_trainee_id"}
-        super().save(*args, **kwargs)
+    trainee: Mapped[User] = relationship(foreign_keys=[trainee_id])
+    promoter_tutor: Mapped[User] = relationship(foreign_keys=[promoter_tutor_id])
+    offer: Mapped[Offer] = relationship()
+
+
+@event.listens_for(Internship, "before_insert")
+@event.listens_for(Internship, "before_update")
+def _fill_open_trainee(_mapper: Any, _connection: Any, internship: Internship) -> None:
+    is_open = internship.status in Internship.OPEN_STATUSES
+    internship.open_trainee_id = internship.trainee_id if is_open else None
 
 
 class RegisterEntry(UUIDModel):
-    class Status(models.TextChoices):
+    class Status(StrEnum):
         PENDING = "PENDING"
         APPROVED = "APPROVED"
         REJECTED = "REJECTED"
 
-    internship = models.ForeignKey(Internship, on_delete=models.PROTECT, related_name="entries")
-    date = models.DateField()
-    start_time = models.TimeField()
-    end_time = models.TimeField()
-    minutes = models.PositiveIntegerField()
-    activity = models.CharField(max_length=1000)
-    status = models.CharField(max_length=16, choices=Status, default=Status.PENDING)
-    rejection_reason = models.TextField(null=True, blank=True)
-    created_by = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
-    approved_at = models.DateTimeField(null=True, blank=True)
-    # To be raised at every change of content or status, also with QuerySet.update(): an approval
-    # names the version it has seen.
-    version = models.PositiveIntegerField(default=1, editable=False)
+    __tablename__ = "tirocinio_smart_registerentry"
+    __table_args__ = (
+        CheckConstraint("end_time > start_time", name="entry_end_after_start"),
+        Index("registerentry_internship_date_idx", "internship_id", "date", "start_time"),
+    )
 
-    class Meta:
-        ordering = ["date", "start_time"]
-        indexes = [models.Index(fields=["internship", "date", "start_time"])]
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(end_time__gt=F("start_time")), name="entry_end_after_start"
-            )
-        ]
+    internship_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_internship.id")
+    )
+    date: Mapped[date] = mapped_column(Date)
+    start_time: Mapped[time] = mapped_column(PreciseTime)
+    end_time: Mapped[time] = mapped_column(PreciseTime)
+    minutes: Mapped[int] = mapped_column(Unsigned)
+    activity: Mapped[str] = mapped_column(String(1000))
+    status: Mapped[str] = mapped_column(String(16), default=Status.PENDING)
+    rejection_reason: Mapped[str | None] = mapped_column(LongText)
+    created_by_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
+    )
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # To be raised at every change of content or status, also with an UPDATE statement: an
+    # approval names the version it has seen.
+    version: Mapped[int] = mapped_column(Unsigned, default=1)
+
+    internship: Mapped[Internship] = relationship()
+    created_by: Mapped[User] = relationship()
 
 
 class Notification(UUIDModel):
-    class Type(models.TextChoices):
+    class Type(StrEnum):
         HOURS_REACHED = "HOURS_REACHED"
         # A waiting request was deleted: its offer closed or the agreement ended.
         INTERNSHIP_REQUEST_REMOVED = "INTERNSHIP_REQUEST_REMOVED"
@@ -370,88 +415,164 @@ class Notification(UUIDModel):
         ADMIN_DEACTIVATED = "ADMIN_DEACTIVATED"
         ADMIN_PASSWORD_RESET = "ADMIN_PASSWORD_RESET"  # noqa: S105
 
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="notifications")
-    type = models.CharField(max_length=32, choices=Type)
-    internship = models.ForeignKey(Internship, null=True, blank=True, on_delete=models.CASCADE)
+    __tablename__ = "tirocinio_smart_notification"
+    # Once per internship. Without one (a removed request) NULLs never collide.
+    __table_args__ = (UniqueConstraint("internship_id", "type", name="one_notification_per_type"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True
+    )
+    type: Mapped[str] = mapped_column(String(32))
+    internship_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_internship.id", ondelete="CASCADE"), index=True
+    )
     # For the text of the notifications about a request or an internship that ended.
-    offer = models.ForeignKey(Offer, null=True, blank=True, on_delete=models.CASCADE)
+    offer_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_offer.id", ondelete="CASCADE"), index=True
+    )
     # The promoter tutor the text names: the new one of a trainee, or the one deactivated. Never a
     # trainee, so that erasing one leaves nothing about them in the notifications of others.
-    promoter_tutor = models.ForeignKey(
-        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    promoter_tutor_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True
     )
-    host_organization = models.ForeignKey(
-        HostOrganization, null=True, blank=True, on_delete=models.CASCADE
+    host_organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_hostorganization.id", ondelete="CASCADE"), index=True
     )
     # Null when the account has been deleted, which must not delete the notification.
-    host_tutor = models.ForeignKey(
-        User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    host_tutor_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="SET NULL"), index=True
     )
     # The administrator it happened to, and the one who did it.
-    administrator = models.ForeignKey(
-        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    administrator_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True
     )
-    actor = models.ForeignKey(
-        User, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True
     )
-    created_at = models.DateTimeField(auto_now_add=True)
-    read_at = models.DateTimeField(null=True, blank=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: clock.now())
+    read_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
-    class Meta:
-        ordering = ["-created_at"]
-        # Once per internship. Without one (a removed request) NULLs never collide.
-        constraints = [
-            models.UniqueConstraint(fields=["internship", "type"], name="one_notification_per_type")
-        ]
+    offer: Mapped[Offer | None] = relationship()
+    host_organization: Mapped[HostOrganization | None] = relationship()
+    promoter_tutor: Mapped[User | None] = relationship(foreign_keys=[promoter_tutor_id])
+    host_tutor: Mapped[User | None] = relationship(foreign_keys=[host_tutor_id])
+    administrator: Mapped[User | None] = relationship(foreign_keys=[administrator_id])
+    actor: Mapped[User | None] = relationship(foreign_keys=[actor_id])
 
 
 class Feedback(UUIDModel):
-    internship = models.ForeignKey(Internship, on_delete=models.PROTECT, related_name="feedback")
-    author = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
-    text = models.TextField()
-    created_at = models.DateTimeField(auto_now_add=True)
+    __tablename__ = "tirocinio_smart_feedback"
+
+    internship_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_internship.id"), index=True
+    )
+    author_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id"), index=True
+    )
+    text: Mapped[str] = mapped_column(LongText)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: clock.now())
+
+    author: Mapped[User] = relationship()
 
 
-class LoginThrottle(models.Model):
+class LoginThrottle(Base):
     """Sign-in attempts of one address or account in the current window."""
 
-    key = models.CharField(max_length=64, primary_key=True)  # SHA-256, no personal data.
+    __tablename__ = "tirocinio_smart_loginthrottle"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)  # SHA-256, no personal data.
     # SHA-256 of the account the attempts are on, if any: to reset them from every network.
-    account = models.CharField(max_length=64, blank=True, default="", db_index=True)
-    attempts = models.PositiveIntegerField(default=0)
-    expires_at = models.DateTimeField(db_index=True)
+    account: Mapped[str] = mapped_column(String(64), default="", index=True)
+    attempts: Mapped[int] = mapped_column(Unsigned, default=0)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
 
 
-class LoginSession(models.Model):
+class LoginSession(Base):
     """A sign-in with password, known to the browser by an HttpOnly cookie. Only `authorize` and
     the sign-out use it: the API needs an access token."""
 
-    digest = models.CharField(max_length=64, primary_key=True)  # SHA-256 of the cookie.
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
-    session_epoch = models.PositiveIntegerField()
-    authenticated_at = models.DateTimeField()
-    expires_at = models.DateTimeField(db_index=True)
+    __tablename__ = "tirocinio_smart_loginsession"
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)  # SHA-256 of the cookie.
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True
+    )
+    session_epoch: Mapped[int] = mapped_column(Unsigned)
+    authenticated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+
+    user: Mapped[User] = relationship()
 
 
-class CodeLogin(models.Model):
-    """The sign-in a pending authorization code comes from."""
+class OAuthClient(Base):
+    """A public client of the OAuth2 server: the front end. It has no secret."""
 
-    code_checksum = models.CharField(max_length=64, primary_key=True)
-    session_epoch = models.PositiveIntegerField()
-    authenticated_at = models.DateTimeField(db_index=True)
+    __tablename__ = "tirocinio_smart_oauthclient"
 
-
-class RefreshFamily(models.Model):
-    """The sign-in a chain of rotated refresh tokens comes from."""
-
-    family = models.UUIDField(primary_key=True)
-    session_epoch = models.PositiveIntegerField()
-    authenticated_at = models.DateTimeField(db_index=True)
+    client_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255))
+    redirect_uris: Mapped[str] = mapped_column(LongText)  # Separated by spaces.
 
 
-class AccessEpoch(models.Model):
-    """The epoch an access token was issued in."""
+def _owner() -> Mapped[uuid.UUID]:
+    return mapped_column(Id, ForeignKey("tirocinio_smart_user.id", ondelete="CASCADE"), index=True)
 
-    token_checksum = models.CharField(max_length=64, primary_key=True)
-    session_epoch = models.PositiveIntegerField()
-    expires_at = models.DateTimeField(db_index=True)
+
+def _client() -> Mapped[str]:
+    return mapped_column(
+        String(100),
+        ForeignKey("tirocinio_smart_oauthclient.client_id", ondelete="CASCADE"),
+        index=True,
+    )
+
+
+class AuthorizationCode(Base):
+    """A code waiting to be exchanged, with the sign-in it comes from. Only its hash is kept."""
+
+    __tablename__ = "tirocinio_smart_authorizationcode"
+
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = _owner()
+    client_id: Mapped[str] = _client()
+    redirect_uri: Mapped[str] = mapped_column(LongText)
+    code_challenge: Mapped[str] = mapped_column(String(128))
+    code_challenge_method: Mapped[str] = mapped_column(String(10))
+    scope: Mapped[str] = mapped_column(String(100))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    session_epoch: Mapped[int] = mapped_column(Unsigned)
+    authenticated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+
+    user: Mapped[User] = relationship()
+
+
+class AccessToken(Base):
+    __tablename__ = "tirocinio_smart_accesstoken"
+
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = _owner()
+    client_id: Mapped[str] = _client()
+    scope: Mapped[str] = mapped_column(String(100))
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    session_epoch: Mapped[int] = mapped_column(Unsigned)
+
+    user: Mapped[User] = relationship()
+
+
+class RefreshToken(Base):
+    """A refresh token of a chain of rotations (a family), with the sign-in the chain comes from.
+    The used ones stay, revoked, until the sign-in ends: presenting one again closes the chain."""
+
+    __tablename__ = "tirocinio_smart_refreshtoken"
+
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = _owner()
+    client_id: Mapped[str] = _client()
+    scope: Mapped[str] = mapped_column(String(100))
+    family: Mapped[uuid.UUID] = mapped_column(Id, index=True)
+    # The access token issued with it, which is revoked with it.
+    access_checksum: Mapped[str] = mapped_column(String(64), index=True)
+    session_epoch: Mapped[int] = mapped_column(Unsigned)
+    authenticated_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    user: Mapped[User] = relationship()

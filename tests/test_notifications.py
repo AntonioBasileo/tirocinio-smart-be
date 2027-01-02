@@ -3,11 +3,10 @@
 import ast
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, mock
 
-from django.test import SimpleTestCase
-
-from tests.support import frozen_at, make_user
+from tests.orm import failing_insert, reload, remove, rows
+from tests.support import db, frozen_at, make_user
 from tests.world import (
     WorldTestCase,
     give_temporary_password,
@@ -15,7 +14,7 @@ from tests.world import (
     make_trainee,
     offer_body,
 )
-from tirocinio_smart.models import Notification, Role
+from tirocinio_smart.models import Notification, Role, User
 from tirocinio_smart.services import admin as admin_services
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,8 +31,8 @@ class EventTestCase(WorldTestCase):
     def told(self):
         """(recipient, type, promoter_tutor, host_organization) of every notification."""
         return sorted(
-            (n.user.email, n.type, n.promoter_tutor_id, n.host_organization_id)
-            for n in Notification.objects.select_related("user")
+            (db().get(User, n.user_id).email, n.type, n.promoter_tutor_id, n.host_organization_id)
+            for n in rows(Notification)
         )
 
     def expect(self, *rows):
@@ -69,7 +68,7 @@ class PromoterTutorDeactivationTests(EventTestCase):
             (self.promoter_tutor, "ACCOUNT_DEACTIVATED", None, None),
         )
         self.post(self.promoter_tutor, "deactivate", body)  # Again: nobody is told twice.
-        self.assertEqual(Notification.objects.count(), 5)
+        self.assertEqual(rows(Notification).count(), 5)
 
         (seen,) = self.ok(self.trainee, "GET", PATH)["items"]
         self.assertEqual(
@@ -96,7 +95,7 @@ class PromoterTutorDeactivationTests(EventTestCase):
         lonely = make_user("lonely@ente.test", Role.PROMOTER_TUTOR)
         self.post(lonely, "deactivate", {})
         self.post(lonely, "reactivate")
-        types = Notification.objects.filter(user=lonely).values_list("type", flat=True)
+        types = rows(Notification).filter(user=lonely).values_list("type", flat=True)
         self.assertEqual(sorted(types), ["ACCOUNT_DEACTIVATED", "PASSWORD_RESET_BY_ADMIN"])
 
     def test_an_administrator_with_nobody_else_to_tell(self):
@@ -113,8 +112,8 @@ class AdministratorNotificationTests(EventTestCase):
 
     def among_administrators(self):
         return sorted(
-            (n.user.email, n.type, n.administrator_id, n.actor_id)
-            for n in Notification.objects.filter(type__startswith="ADMIN_").select_related("user")
+            (db().get(User, n.user_id).email, n.type, n.administrator_id, n.actor_id)
+            for n in rows(Notification).filter(type__startswith="ADMIN_")
         )
 
     def row(self, recipient, kind):
@@ -123,7 +122,7 @@ class AdministratorNotificationTests(EventTestCase):
     def test_a_deactivation(self):
         self.post(self.second, "deactivate", {})
         self.post(self.second, "deactivate", {})  # Again: nobody is told twice.
-        self.assertEqual(Notification.objects.count(), 1)
+        self.assertEqual(rows(Notification).count(), 1)
         self.assertEqual(self.among_administrators(), [self.row(self.third, "ADMIN_DEACTIVATED")])
 
         (seen,) = self.ok(self.third, "GET", PATH)["items"]
@@ -141,16 +140,16 @@ class AdministratorNotificationTests(EventTestCase):
         self.post(self.second, "temporary-password")
         expected = [self.row(self.third, "ADMIN_PASSWORD_RESET")]
         self.assertEqual(self.among_administrators(), expected)
-        (own,) = Notification.objects.filter(user=self.second)
+        (own,) = rows(Notification).filter(user=self.second)
         self.assertEqual(
             (own.type, own.administrator_id, own.actor_id), ("PASSWORD_RESET_BY_ADMIN", None, None)
         )
 
         self.post(self.second, "deactivate", {})
-        Notification.objects.all().delete()
+        rows(Notification).all().delete()
         self.post(self.second, "reactivate")
         self.assertEqual(self.among_administrators(), expected)
-        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(rows(Notification).count(), 2)
 
     def test_two_events_are_two_notifications(self):
         self.post(self.second, "temporary-password")
@@ -160,7 +159,7 @@ class AdministratorNotificationTests(EventTestCase):
         )
 
     def test_only_two_administrators(self):
-        self.third.delete()
+        remove(self.third)
         self.post(self.second, "temporary-password")
         self.post(self.second, "deactivate", {})
         self.post(self.second, "reactivate")
@@ -189,21 +188,24 @@ class AdministratorNotificationTests(EventTestCase):
             (f"{base}/temporary-password", None),
             (f"/api/users/{off.id}/reactivate", None),
         )
-        failures = (
-            (Notification.objects, "bulk_create"),
-            (admin_services, "managed_users"),  # After the notifications were written.
-        )
+        failures = {
+            "the insert of the notifications": lambda: failing_insert(Notification),
+            # After the notifications were written.
+            "managed_users": lambda: mock.patch.object(
+                admin_services, "managed_users", side_effect=RuntimeError
+            ),
+        }
         for path, body in actions:
-            for target, name in failures:
+            for name, failure in failures.items():
                 with self.subTest(path=path, failing=name):
                     with (
-                        mock.patch.object(target, name, side_effect=RuntimeError),
+                        failure(),
                         self.assertLogs("api.main", "ERROR"),
                     ):
                         self.ok(self.admin, "POST", path, body, 500)
-                    self.assertEqual(Notification.objects.count(), 0)
-                    self.second.refresh_from_db()
-                    off.refresh_from_db()
+                    self.assertEqual(rows(Notification).count(), 0)
+                    reload(self.second)
+                    reload(off)
                     self.assertEqual(
                         (self.second.status, self.second.must_change_password, off.status),
                         ("ACTIVE", False, "DISABLED"),
@@ -272,7 +274,7 @@ class HostTutorNotificationTests(EventTestCase):
             (self.second, "HOST_TUTOR_DEACTIVATED", None, organization),
             (self.host_tutor, "ACCOUNT_DEACTIVATED", None, None),
         )
-        named = {(n.type, n.host_tutor_id) for n in Notification.objects.exclude(host_tutor=None)}
+        named = {(n.type, n.host_tutor_id) for n in rows(Notification).exclude(host_tutor=None)}
         self.assertEqual(
             named,
             {
@@ -323,7 +325,7 @@ class HostTutorNotificationTests(EventTestCase):
         self.assertEqual(sorted(n["hostTutor"] is None for n in seen), [False, True], seen)
         self.assertEqual({n["hostOrganizationName"] for n in seen}, {"Acme"})
         # A deleted account is not a deactivation: the administrators were told of the first only.
-        told = Notification.objects.filter(type="HOST_TUTOR_DEACTIVATED")
+        told = rows(Notification).filter(type="HOST_TUTOR_DEACTIVATED")
         self.assertEqual(told.count(), 1)
 
 
@@ -344,20 +346,18 @@ class UndoneTogetherTests(EventTestCase):
         ):
             with self.subTest(path=path):
                 with (
-                    mock.patch.object(
-                        Notification.objects, "bulk_create", side_effect=RuntimeError
-                    ),
+                    failing_insert(Notification),
                     self.assertLogs("api.main", "ERROR"),
                 ):
                     self.ok(self.admin, method, path, body, 500)
                 for row in (self.promoter_tutor, self.host_tutor, self.trainee, self.offer):
-                    row.refresh_from_db()
+                    reload(row)
                 self.assertEqual(
                     (self.promoter_tutor.status, self.host_tutor.status), ("ACTIVE", "ACTIVE")
                 )
                 self.assertEqual(self.offer.host_tutor_id, self.host_tutor.pk)
                 self.assertFalse(self.trainee.must_change_password)
-                self.assertEqual(Notification.objects.count(), 0)
+                self.assertEqual(rows(Notification).count(), 0)
 
 
 class ErasureNotificationTests(EventTestCase):
@@ -373,13 +373,13 @@ class ErasureNotificationTests(EventTestCase):
             {"replacementPromoterTutorId": str(self.other_promoter_tutor.id)},
         )
         self.post(self.trainee, "temporary-password")
-        others = Notification.objects.exclude(user=self.trainee).count()
+        others = rows(Notification).exclude(user=self.trainee).count()
 
         body = {"confirmEmail": self.trainee.email}
         self.post(self.trainee, "erase", body, 204)
 
-        self.assertEqual(Notification.objects.count(), others)
-        self.assertNotIn(self.trainee.email, str(list(Notification.objects.values())))
+        self.assertEqual(rows(Notification).count(), others)
+        self.assertNotIn(self.trainee.email, str(list(rows(Notification).values())))
         for user in (self.other_promoter_tutor, self.second, colleague):
             found = str(self.ok(user, "GET", PATH))
             self.assertNotIn(self.trainee.email, found)
@@ -391,8 +391,8 @@ class SectionTests(WorldTestCase):
         super().setUp()
         for hour in range(25):
             with frozen_at(datetime(2026, 1, 1 + hour // 24, hour % 24, tzinfo=UTC)):
-                Notification.objects.create(user=self.trainee, type="HOURS_REACHED")
-        self.theirs = Notification.objects.create(user=self.other_trainee, type="HOURS_REACHED")
+                rows(Notification).create(user=self.trainee, type="HOURS_REACHED")
+        self.theirs = rows(Notification).create(user=self.other_trainee, type="HOURS_REACHED")
 
     def page(self, query="", user=None):
         return self.ok(user or self.trainee, "GET", PATH + query)
@@ -441,10 +441,8 @@ class SectionTests(WorldTestCase):
         self.ok(self.trainee, "POST", PATH + "/read-all", status=204)
         self.assertEqual(self.unread(), {"count": 0})
         self.assertEqual(self.page("?read=false")["total"], 0)
-        self.assertEqual(
-            Notification.objects.get(pk=first).read_at, datetime(2026, 2, 1, tzinfo=UTC)
-        )
-        self.theirs.refresh_from_db()
+        self.assertEqual(rows(Notification).get(pk=first).read_at, datetime(2026, 2, 1, tzinfo=UTC))
+        reload(self.theirs)
         self.assertIsNone(self.theirs.read_at)
         self.assertEqual(self.unread(self.other_trainee), {"count": 1})
 
@@ -459,7 +457,7 @@ class SectionTests(WorldTestCase):
         self.refused(self.trainee, "POST", f"{PATH}/{self.theirs.id}/read", 404, "NOT_FOUND")
 
 
-class NoEmailTests(SimpleTestCase):
+class NoEmailTests(TestCase):
     def test_no_code_can_send_one(self):
         senders = ("django.core.mail", "smtplib", "email.mime", "email.message")
         for folder in ("api", "config", "tirocinio_smart"):

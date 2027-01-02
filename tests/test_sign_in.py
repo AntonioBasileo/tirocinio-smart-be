@@ -5,11 +5,10 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
-from django.utils import timezone
-
 from api import routes
 from api.auth import COOKIE
 from tests.browser import Browser
+from tests.orm import rows
 from tests.support import (
     FORM,
     PASSWORD,
@@ -18,6 +17,7 @@ from tests.support import (
     make_host_organization,
     make_user,
 )
+from tirocinio_smart import clock
 from tirocinio_smart.models import LoginThrottle, User
 
 EMAIL = "mario.rossi@studenti.ente.test"
@@ -73,7 +73,7 @@ class SignInTests(OAuthTestCase):
         self.assertEqual(cookie["samesite"].lower(), "strict")
         self.assertEqual((cookie["path"], cookie["domain"]), ("/", ""))
         self.assertEqual(int(cookie["max-age"]), 8 * 60 * 60)
-        self.assertIsNotNone(User.objects.get().last_login)
+        self.assertIsNotNone(rows(User).get().last_login)
 
     def test_host_organization_user_gets_the_host_organization_id(self):
         host_organization = make_host_organization()
@@ -120,7 +120,7 @@ class SignInTests(OAuthTestCase):
         self.assertEqual(response.status_code, 200, response.content)
 
     def test_no_csrf_token_endpoint_or_cookie(self):
-        self.assertEqual(self.client.get("/api/auth/csrf").status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/csrf").status_code, 404)
         self.assertNotIn("XSRF-TOKEN", self.sign_in(EMAIL).cookies)
 
     def test_only_json_is_accepted(self):
@@ -169,7 +169,7 @@ class ThrottleTests(OAuthTestCase):
     def setUp(self):
         super().setUp()
         self.user = make_user()
-        self.start = timezone.now()
+        self.start = clock.now()
         patcher, self.sleep = without_waiting()
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -307,7 +307,7 @@ class ThrottleTests(OAuthTestCase):
 
     def test_counters_hold_no_personal_data(self):
         self.fail()
-        stored = str(list(LoginThrottle.objects.values()))
+        stored = str(list(rows(LoginThrottle).values()))
         self.assertNotIn("mario", stored)
         self.assertNotIn(str(self.user.pk), stored)
         self.assertNotIn("127.0.0.1", stored)

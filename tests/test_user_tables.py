@@ -1,52 +1,51 @@
-"""No Django groups nor permissions for the users: the tables of the database, and every access
-still working without the two that linked them (decision of the user)."""
+"""The tables of the database, without any of groups and permissions (decision of the user), and
+every access of a user made by the commands of the server."""
 
-from io import StringIO
-from unittest import mock
+from unittest import TestCase
 
-from django.core.management import call_command
-from django.db import connection
+from alembic import command as alembic
+from sqlalchemy import inspect
 
 from tests.browser import Browser
-from tests.support import PASSWORD, OAuthTestCase
+from tests.orm import rows
+from tests.support import PASSWORD, OAuthTestCase, run_command
+from tirocinio_smart import db
+from tirocinio_smart.commands import alembic_config
 from tirocinio_smart.models import Role, User
 
 # A table more, of the application or of a library, must be a choice: add it here only then.
 TABLES = {
-    # Django creates these by itself and the application does not use them (README).
-    "auth_group",
-    "auth_group_permissions",
-    "auth_permission",
-    "django_content_type",
-    "django_migrations",
-    "oauth2_provider_accesstoken",
-    "oauth2_provider_application",
-    "oauth2_provider_devicegrant",
-    "oauth2_provider_grant",
-    "oauth2_provider_idtoken",
-    "oauth2_provider_refreshtoken",
-    "tirocinio_smart_accessepoch",
-    "tirocinio_smart_codelogin",
-    "tirocinio_smart_appsettings",
-    "tirocinio_smart_hostorganization",
-    "tirocinio_smart_feedback",
-    "tirocinio_smart_internship",
-    "tirocinio_smart_internshiphourssettings",
-    "tirocinio_smart_loginsession",
-    "tirocinio_smart_loginthrottle",
-    "tirocinio_smart_notification",
-    "tirocinio_smart_offer",
-    "tirocinio_smart_proposal",
-    "tirocinio_smart_refreshfamily",
-    "tirocinio_smart_registerentry",
-    "tirocinio_smart_traineeprofile",
-    "tirocinio_smart_user",
+    f"tirocinio_smart_{name}"
+    for name in (
+        "accesstoken",
+        "appsettings",
+        "authorizationcode",
+        "feedback",
+        "hostorganization",
+        "internship",
+        "internshiphourssettings",
+        "loginsession",
+        "loginthrottle",
+        "notification",
+        "oauthclient",
+        "offer",
+        "proposal",
+        "refreshtoken",
+        "registerentry",
+        "traineeprofile",
+        "user",
+    )
 }
 
 
-class TableTests(OAuthTestCase):
+class TableTests(TestCase):
     def test_the_tables_of_a_new_database(self):
-        self.assertEqual(set(connection.introspection.table_names()), TABLES)
+        db.Base.metadata.drop_all(db.engine())
+        self.addCleanup(db.Base.metadata.drop_all, db.engine())
+        self.addCleanup(alembic.downgrade, alembic_config(), "base")
+        alembic.upgrade(alembic_config(), "head")
+        tables = set(inspect(db.engine()).get_table_names())
+        self.assertEqual(tables, TABLES | {"alembic_version"})
 
 
 class AccessTests(OAuthTestCase):
@@ -60,23 +59,12 @@ class AccessTests(OAuthTestCase):
         self.assertEqual(browser.sign_out().status_code, 204)
 
     def test_superuser_then_a_password_changed_on_the_server(self):
-        with mock.patch.dict("os.environ", {"DJANGO_SUPERUSER_PASSWORD": PASSWORD}):
-            call_command(
-                "createsuperuser",
-                interactive=False,
-                email="root@ente.test",
-                first_name="A",
-                last_name="B",
-                stdout=StringIO(),
-            )
-        user = User.objects.get()
+        answers = ["root@ente.test", "A", "B"]
+        run_command("createsuperuser", answers=answers, passwords=[PASSWORD, PASSWORD])
+        user = rows(User).get()
         self.assertEqual((user.role, user.is_superuser), (Role.ADMIN, True))
         self.assert_whole_flow(user.email, PASSWORD)
         new = PASSWORD + " changed"
-        with mock.patch(
-            "django.contrib.auth.management.commands.changepassword.getpass.getpass",
-            return_value=new,
-        ):
-            call_command("changepassword", user.email, stdout=StringIO())
+        run_command("changepassword", user.email, passwords=[new, new])
         self.assert_whole_flow(user.email, new)
-        self.assertTrue(User.objects.get().is_superuser)
+        self.assertTrue(rows(User).get().is_superuser)

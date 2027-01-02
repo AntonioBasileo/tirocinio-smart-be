@@ -1,40 +1,15 @@
-"""What every router shares: the route classes and common parameters."""
+"""What every router shares: paths and common parameters."""
 
-from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
-from fastapi.security import OAuth2AuthorizationCodeBearer
+from fastapi import Depends, Query, Request
 
-from api.auth import AUTHORIZE_PATH, TOKEN_PATH, with_connection
 from api.errors import ApiError
-from api.security import SecuredRoute
 from tirocinio_smart.rules import RuleViolation
 from tirocinio_smart.services.common import lookups as lookups_services
 
 # Shared by the files whose endpoints are under the register of an internship.
 REGISTER = "/internships/{internship_id}/register"
-
-
-class DatabaseRoute(SecuredRoute):
-    """The endpoints must not be `async`: the ORM blocks, so they run in a thread."""
-
-    def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
-        super().__init__(path, with_connection(endpoint), **kwargs)
-
-
-# The middleware checks the token: the dependency only declares it in the documentation.
-with_token = Depends(
-    OAuth2AuthorizationCodeBearer(
-        authorizationUrl=AUTHORIZE_PATH, tokenUrl=TOKEN_PATH, auto_error=False
-    )
-)
-
-
-def protected_router() -> APIRouter:
-    """A router under /api, whose endpoints take a token. Who may call each one is declared on it
-    (api.security)."""
-    return APIRouter(prefix="/api", route_class=DatabaseRoute, dependencies=[with_token])
 
 
 def _require_json(request: Request) -> None:

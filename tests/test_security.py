@@ -1,26 +1,35 @@
-"""The access declared on each endpoint (api.security) and enforced by AuthMiddleware."""
+"""The access declared on each endpoint (api.security): a dependency, the first of its route."""
 
+import asyncio
 import secrets
-from unittest import mock
+import tempfile
+from unittest import TestCase, mock
 from urllib.parse import unquote
 from uuid import uuid4
 
-from django.core.exceptions import ImproperlyConfigured
-from django.test import SimpleTestCase, override_settings
-from fastapi import APIRouter
-from fastapi.routing import APIRoute, iter_route_contexts
+from fastapi import APIRouter, Depends, FastAPI
+from fastapi.routing import iter_route_contexts
 
 from api.main import create_app
 from api.routes import ROUTERS
-from api.security import SecuredRoute, authenticated, permit_all, roles_allowed
+from api.security import (
+    ConfigurationError,
+    authenticated,
+    check_access_declarations,
+    permit_all,
+    roles_allowed,
+)
+from config import settings
 from config.asgi import app as application
 from tests import test_access_log
 from tests.browser import Browser
+from tests.orm import rows
 from tests.support import later, make_user
 from tests.test_api import EXPECTED_PUBLIC
 from tests.test_health import forget_checks
 from tests.world import WorldTestCase
 from tirocinio_smart.models import Role, User
+from tirocinio_smart.services.common import accounts
 
 ADMIN, TRAINEE = Role.ADMIN, Role.TRAINEE
 
@@ -38,77 +47,157 @@ def named(name):
     return handler
 
 
-class StartupTests(SimpleTestCase):
-    def assert_does_not_start(self, router):
+class StartupTests(TestCase):
+    """The application does not start with a route that does not say who may call it."""
+
+    def assert_does_not_start(self, *routers, message="/undeclared"):
         with (
-            mock.patch("api.main.ROUTERS", (*ROUTERS, router)),
-            self.assertRaisesMessage(ImproperlyConfigured, "/undeclared"),
+            mock.patch("api.main.ROUTERS", (*ROUTERS, *routers)),
+            self.assertRaisesRegex(ConfigurationError, message),
         ):
             create_app()
 
-    def test_without_an_annotation(self):
-        router = APIRouter(route_class=SecuredRoute)
+    def route(self, **options):
+        router = APIRouter(**options)
         router.add_api_route("/undeclared", named("x"), methods=["GET"])
+        return router
+
+    def declared(self, *dependencies, **options):
+        router = APIRouter(**options)
+        router.add_api_route(
+            "/undeclared", named("x"), methods=["GET"], dependencies=list(dependencies)
+        )
+        return router
+
+    def test_without_a_declaration(self):
+        self.assert_does_not_start(self.route())
+
+    def test_the_control_one_declaration_in_first_place_starts(self):
+        for marker in (permit_all(), authenticated(), roles_allowed(ADMIN)):
+            router = self.declared(marker, Depends(lambda: None))
+            with mock.patch("api.main.ROUTERS", (*ROUTERS, router)):
+                create_app()
+
+    def test_two_declarations(self):
+        markers = (permit_all, authenticated, lambda: roles_allowed(ADMIN))
+        for first in markers:
+            for second in (*markers, lambda: permit_all(read_token=False)):
+                with self.subTest(first=first, second=second):
+                    self.assert_does_not_start(self.declared(first(), second()))
+
+    def test_a_declaration_that_is_not_first(self):
+        self.assert_does_not_start(self.declared(Depends(lambda: None), authenticated()))
+
+    def test_a_declaration_on_the_router_and_on_the_route(self):
+        self.assert_does_not_start(
+            self.declared(authenticated(), dependencies=[permit_all(read_token=False)])
+        )
+
+    def test_dependencies_of_the_application(self):
+        class WithDependency(FastAPI):
+            def __init__(self, **options):
+                super().__init__(dependencies=[Depends(lambda: None)], **options)
+
+        with mock.patch("api.main.FastAPI", WithDependency):
+            self.assert_does_not_start(message="first dependency")
+
+    def test_dependencies_of_the_inclusion_of_a_router(self):
+        inner = self.declared(authenticated())
+        app = create_app()
+        app.include_router(inner, prefix="/t", dependencies=[Depends(lambda: None)])
+        with self.assertRaisesRegex(ConfigurationError, "/t/undeclared"):
+            check_access_declarations(app, frozenset())
+        outer = APIRouter()
+        outer.include_router(inner, dependencies=[Depends(lambda: None)])
+        self.assert_does_not_start(outer)
+        outermost = APIRouter()
+        middle = APIRouter()
+        middle.include_router(inner)
+        outermost.include_router(middle, dependencies=[Depends(lambda: None)])
+        self.assert_does_not_start(outermost)
+        plain = APIRouter()  # The control: an inclusion without dependencies starts.
+        plain.include_router(inner, prefix="/t")
+        app = create_app()
+        app.include_router(plain)
+        check_access_declarations(app, frozenset())
+
+    def lifespan(self, app):
+        messages = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+        sent = []
+
+        async def receive():
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        asyncio.run(app({"type": "lifespan", "state": {}}, receive, send))
+        return [message["type"] for message in sent]
+
+    def test_a_route_added_after_create_app_stops_the_server_from_starting(self):
+        self.assertEqual(
+            self.lifespan(create_app()),
+            ["lifespan.startup.complete", "lifespan.shutdown.complete"],
+        )
+        app = create_app()
+        app.add_api_route("/undeclared", named("x"), methods=["GET"])
+        with self.assertRaisesRegex(ConfigurationError, "/undeclared"):
+            self.lifespan(app)
+
+    def test_a_declaration_among_the_parameters_counts_only_if_it_runs_first(self):
+        marker = authenticated()
+
+        def handler(_access=marker):
+            return {}
+
+        router = APIRouter()
+        router.add_api_route("/undeclared", handler, methods=["GET"])
+        with mock.patch("api.main.ROUTERS", (*ROUTERS, router)):
+            app = create_app()
+        self.assertEqual(Browser(app=app).get("/undeclared").status_code, 401)  # Enforced.
+        router = APIRouter()
+        router.add_api_route(
+            "/undeclared", handler, methods=["GET"], dependencies=[Depends(lambda: None)]
+        )
         self.assert_does_not_start(router)
 
-    def test_with_the_annotation_above_the_route_decorator(self):
-        for annotation in (permit_all, authenticated, roles_allowed(ADMIN)):
-            with self.subTest(annotation=annotation):
-                router = APIRouter(route_class=SecuredRoute)
-                annotation(router.get("/undeclared")(named("x")))
-                self.assert_does_not_start(router)
+    def test_added_to_the_application(self):
+        app = create_app()
+        app.add_api_route("/undeclared", named("x"), methods=["GET"])
+        with self.assertRaisesRegex(ConfigurationError, "/undeclared"):
+            check_access_declarations(app, frozenset())
 
-    def test_a_route_class_that_does_not_read_the_declaration(self):
-        router = APIRouter(route_class=APIRoute)
-        router.get("/undeclared")(permit_all(named("x")))
-        self.assert_does_not_start(router)
-
-    def test_a_websocket(self):
+    def test_a_mount_and_a_websocket(self):
+        app = create_app()
+        app.mount("/undeclared", FastAPI())
+        with self.assertRaisesRegex(ConfigurationError, "/undeclared"):
+            check_access_declarations(app, frozenset())
         router = APIRouter()
         router.add_api_websocket_route("/undeclared", named("x"))
         self.assert_does_not_start(router)
 
+    def test_a_frontend_of_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            message = r"app.frontend\(\) serves files without any access check"
+            router = APIRouter()
+            router.frontend("/site", directory=folder)
+            self.assert_does_not_start(router, message=message)
+            outer = APIRouter()
+            outer.include_router(router, prefix="/inner")
+            self.assert_does_not_start(outer, message=message)
 
-class DeclarationTests(SimpleTestCase):
-    def test_only_one_per_endpoint(self):
-        annotations = (permit_all, authenticated, roles_allowed(ADMIN))
-        for first in annotations:
-            for second in (*annotations, permit_all(read_token=False)):
-                with self.subTest(first=first, second=second):
-                    declared = first(named("x"))
-                    with self.assertRaisesMessage(ImproperlyConfigured, "twice"):
-                        second(declared)
+            class WithFrontend(FastAPI):
+                def __init__(self, **kwargs):
+                    super().__init__(**kwargs)
+                    self.frontend("/site", directory=folder)
+
+            with mock.patch("api.main.FastAPI", WithFrontend):
+                self.assert_does_not_start(message=message)
 
     def test_roles_allowed_needs_roles(self):
-        # The second is `@roles_allowed` written without parentheses.
         for arguments in ((), (endpoint,), ("ADMIN",), (ADMIN, None), ([ADMIN],)):
-            with self.subTest(arguments=arguments), self.assertRaises(ImproperlyConfigured):
+            with self.subTest(arguments=arguments), self.assertRaises(ConfigurationError):
                 roles_allowed(*arguments)
-
-    def test_authenticated_with_parentheses_declares_nothing(self):
-        with self.assertRaises(TypeError):
-            authenticated()
-
-
-class AddedAfterTheStartTests(WorldTestCase):
-    def test_without_a_declaration_it_is_closed_to_everyone(self):
-        app = create_app()
-        ran = mock.Mock(return_value={})
-        plain = APIRouter()
-        plain.add_api_route("/late-router", lambda: ran(), methods=["GET"])
-        app.include_router(plain)
-        app.add_api_route("/late-app", lambda: ran(), methods=["GET"])
-        above = APIRouter(route_class=SecuredRoute)
-        permit_all(above.get("/late-above")(lambda: ran()))
-        app.include_router(above)
-        for path in ("/late-router", "/late-app", "/late-above"):
-            with self.subTest(path=path, caller=None):
-                self.assert_problem(Browser(app=app).get(path), 401, "UNAUTHENTICATED")
-            for user in (self.trainee, self.promoter_tutor, self.host_tutor, self.admin):
-                with self.subTest(path=path, caller=user.role):
-                    response = Browser(app=app).get(path, self.bearer(user))
-                    self.assert_problem(response, 403, "FORBIDDEN")
-        ran.assert_not_called()
 
 
 class PublicTests(WorldTestCase):
@@ -144,7 +233,7 @@ class PublicTests(WorldTestCase):
 
     def test_the_token_of_a_disabled_user(self):
         token = self.token_of(self.trainee)
-        User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
+        rows(User).filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
         self.assertEqual(self.get_me(token).status_code, 401)
         self.assert_as_anonymous(token)
 
@@ -162,7 +251,7 @@ class PublicTests(WorldTestCase):
 class ReadAtEveryRequestTests(WorldTestCase):
     def test_a_role_or_status_changed_in_the_database(self):
         headers = self.bearer(self.promoter_tutor)
-        user = User.objects.filter(pk=self.promoter_tutor.pk)
+        user = rows(User).filter(pk=self.promoter_tutor.pk)
 
         def statuses():
             return [
@@ -178,36 +267,58 @@ class ReadAtEveryRequestTests(WorldTestCase):
 
 
 class BeforeTheBodyTests(WorldTestCase):
-    def send(self, headers):
-        """A body that is neither JSON nor declared so; tells whether it was asked for."""
-        asked = []
+    """FastAPI reads the body before the dependencies: who may not call gets 401 or 403 all the
+    same, never the error of the body."""
 
-        async def app(scope, receive, send):
-            async def counted():
-                asked.append(True)
-                return await receive()
+    BODIES = {
+        "not JSON": b"{not json",
+        "not UTF-8": b'{"email": "\xff\xfe"}',
+        "deeply nested": b"[" * 30_000 + b"]" * 30_000,
+        "too large": b"a" * (64 * 1024 + 1),
+    }
 
-            await application(scope, counted, send)
+    def test_access_comes_before_the_errors_of_the_body(self):
+        callers = {
+            "nobody": ({}, 401, "UNAUTHENTICATED"),
+            "false token": ({"authorization": "Bearer false"}, 401, "UNAUTHENTICATED"),
+            "trainee": (self.bearer(self.trainee), 403, "FORBIDDEN"),
+            "promoter tutor": (self.bearer(self.promoter_tutor), 403, "FORBIDDEN"),
+            "host tutor": (self.bearer(self.host_tutor), 403, "FORBIDDEN"),
+        }
+        users = rows(User).count()
+        for name, body in self.BODIES.items():
+            for content_type in ("application/json", "text/plain"):
+                for caller, (headers, status, code) in callers.items():
+                    with self.subTest(body=name, type=content_type, caller=caller):
+                        sent = headers | {"content-type": content_type}
+                        response = Browser().request("POST", "/api/users", body, sent)
+                        if name == "too large":  # Refused on its declared length, before all.
+                            self.assert_problem(response, 413, "PAYLOAD_TOO_LARGE")
+                        else:
+                            self.assert_problem(response, status, code)
+        self.assertEqual(rows(User).count(), users)
 
-        headers = headers | {"content-type": "text/plain"}
-        response = Browser(app=app).request("POST", "/api/users", b"{not json", headers)
-        return response, bool(asked)
+    def test_a_body_too_large_without_a_declared_length(self):
+        """Found only while it is read: the access is looked at again before saying so."""
+        for caller, headers, status in (
+            ("nobody", {}, 401),
+            ("trainee", self.bearer(self.trainee), 403),
+            ("administrator", self.bearer(self.admin), 413),
+        ):
+            with self.subTest(caller=caller):
+                sent = headers | {"content-type": "application/json", "content-length": None}
+                body = self.BODIES["too large"]
+                response = Browser().request("POST", "/api/users", body, sent, chunk_size=4096)
+                self.assertEqual(response.status_code, status, response.content)
 
-    def test_who_may_not_call_is_refused_without_reading_it(self):
-        refused = [self.bearer(u) for u in (self.trainee, self.promoter_tutor, self.host_tutor)]
-        allowed = self.bearer(self.admin)
-        users = User.objects.count()
-        for headers in refused:
-            response, asked = self.send(headers)
-            self.assert_problem(response, 403, "FORBIDDEN")
-            self.assertFalse(asked)
-        response, asked = self.send({})
-        self.assert_problem(response, 401, "UNAUTHENTICATED")
-        self.assertFalse(asked)
-        response, asked = self.send(allowed)
-        self.assert_problem(response, 415, "UNSUPPORTED_MEDIA_TYPE")
-        self.assertTrue(asked)
-        self.assertEqual(User.objects.count(), users)
+    def test_who_may_call_gets_the_error_of_the_body(self):
+        headers = self.bearer(self.admin) | {"content-type": "application/json"}
+        expected = {"not JSON": 422, "not UTF-8": 400, "deeply nested": 422, "too large": 413}
+        for name, body in self.BODIES.items():
+            with self.subTest(body=name):
+                response = Browser().request("POST", "/api/users", body, headers)
+                self.assertEqual(response.status_code, expected[name], response.content)
+                self.assertEqual(response["Content-Type"], "application/problem+json")
 
 
 class OverlappingRoutesTests(WorldTestCase):
@@ -217,8 +328,8 @@ class OverlappingRoutesTests(WorldTestCase):
         """Routes of (method, path, annotation, name), each on a router of its own, in order."""
         app = create_app()
         for method, path, annotation, name in routes:
-            router = APIRouter(route_class=SecuredRoute)
-            router.add_api_route(path, annotation(named(name)), methods=[method])
+            router = APIRouter()
+            router.add_api_route(path, named(name), methods=[method], dependencies=[annotation])
             app.include_router(router, prefix="/t")
         return app
 
@@ -243,7 +354,7 @@ class OverlappingRoutesTests(WorldTestCase):
 
     def test_a_public_route_does_not_open_the_one_that_runs_instead(self):
         closed = ("GET", "/{rest:path}", roles_allowed(ADMIN), "closed")
-        opened = ("GET", "/open", permit_all, "open")
+        opened = ("GET", "/open", permit_all(), "open")
         app = self.app(closed, opened)
         self.assertEqual(self.outcomes(app, "/t/open"), [401, 403, "closed"])
         app = self.app(opened, closed)
@@ -252,7 +363,7 @@ class OverlappingRoutesTests(WorldTestCase):
 
     def test_the_method_chooses_too(self):
         app = self.app(
-            ("GET", "/same", permit_all, "read"),
+            ("GET", "/same", permit_all(), "read"),
             ("POST", "/same", roles_allowed(ADMIN), "write"),
         )
         self.assertEqual(self.outcomes(app, "/t/same"), ["read"] * 3)
@@ -266,14 +377,14 @@ class PathVariantTests(WorldTestCase):
 
     def test_trailing_and_double_slash(self):
         # The redirect carries no data, and the address it names is checked again.
-        for path, trainee in (
+        for path, status in (
             ("/api/users/", 307),
             ("http://localhost//api/users", 404),
             ("/api//users", 404),
         ):
             with self.subTest(path=path):
-                self.assertEqual(self.status(path), 401)
-                self.assertEqual(self.status(path, self.trainee), trainee)
+                self.assertEqual(self.status(path), status)
+                self.assertEqual(self.status(path, self.trainee), status)
         response = Browser().get("/api/users/", self.bearer(self.trainee))
         self.assertEqual(response.content, b"")
 
@@ -289,8 +400,12 @@ class PathVariantTests(WorldTestCase):
             path = route_path.replace("{", "").replace("}", "")
             for method in ("HEAD", "OPTIONS"):
                 with self.subTest(method=method, path=path):
-                    self.assertEqual(self.status(path, method=method), 401)
-                    self.assertEqual(self.status(path, self.admin, method), 405)
+                    signed = self.bearer(self.admin)  # Signing in runs endpoints: before.
+                    with mock.patch("fastapi.routing.run_endpoint_function") as run:
+                        for headers in ({}, signed):
+                            response = Browser().request(method, path, headers=headers)
+                            self.assertEqual(response.status_code, 405, response.content)
+                    run.assert_not_called()
 
     def test_under_a_root_path(self):
         async def app(scope, receive, send):
@@ -306,13 +421,13 @@ class PathVariantTests(WorldTestCase):
         self.assert_problem(no_origin, 403, "CSRF_FAILED")
         public = Browser(app=app).post("/api/auth/login", "{}")
         self.assert_problem(public, 422, "VALIDATION_ERROR")
-        with mock.patch("api.auth._find_user") as find_user:
+        with mock.patch.object(accounts, "user_for_access_token") as find_user:
             response = Browser(app=app).get("/health/live", {"authorization": "Bearer x"})
         self.assertEqual(response.status_code, 204)
         find_user.assert_not_called()
 
 
-class ServerPathTests(SimpleTestCase):
+class ServerPathTests(TestCase):
     def test_percent_encoded_paths_with_a_real_server(self):
         requests = (
             ("GET", "/%68ealth/live"),
@@ -323,7 +438,37 @@ class ServerPathTests(SimpleTestCase):
             ("GET", "/health/%256Cive"),
         )
         statuses, _out, err = test_access_log.ServerTests.serve(self, requests)
-        self.assertEqual(statuses, [204, 401, 401, 401, 401, 401], err)
+        self.assertEqual(statuses, [204, 401, 401, 307, 404, 404], err)
+
+
+class AnswerTests(WorldTestCase):
+    def setUp(self):
+        super().setUp()
+        forget_checks()
+        self.addCleanup(forget_checks)
+
+    def test_the_status_of_ordinary_and_wrong_requests(self):
+        trainee, admin = self.bearer(self.trainee), self.bearer(self.admin)
+        for method, path, headers, status in (
+            ("GET", "/api/me", trainee, 200),
+            ("GET", "/api/users", admin, 200),
+            ("GET", "/api/users", trainee, 403),
+            ("GET", "/api/offers/not-an-id", trainee, 404),
+            ("GET", "/api/nothing", trainee, 404),
+            ("GET", "/api/nothing", {}, 404),
+            ("DELETE", "/api/me", trainee, 405),
+            ("HEAD", "/api/users", admin, 405),
+            ("POST", "/health/live", admin, 405),
+            ("GET", "/api/users/", admin, 307),
+            ("GET", "/api/users/", {}, 307),
+            ("GET", "/health/live", {}, 204),
+            ("GET", "/health/ready", {}, 204),
+            ("GET", "/api/oauth/authorize", {}, 302),  # To the sign-in page.
+            ("POST", "/api/auth/logout", {}, 401),
+        ):
+            with self.subTest(method=method, path=path, signed=bool(headers)):
+                response = Browser().request(method, path, headers=headers)
+                self.assertEqual(response.status_code, status, response.content)
 
 
 class OpenApiAccessTests(WorldTestCase):
@@ -333,21 +478,23 @@ class OpenApiAccessTests(WorldTestCase):
     def status(self, app, method, path=PATH, headers=None):
         return Browser(app=app).request(method, path, headers=headers).status_code
 
-    def test_with_debug_only_get_is_public(self):
-        with override_settings(DEBUG=True):
+    def test_with_debug_only_get_is_served(self):
+        with mock.patch.object(settings, "DEBUG", True):
             app = create_app()
         self.assertEqual(self.status(app, "GET"), 200)
         false = {"authorization": "Bearer false"}
         self.assertEqual(self.status(app, "GET", headers=false), 200)
-        self.assertEqual(self.status(app, "GET", self.PATH + "/"), 401)
+        self.assertEqual(self.status(app, "GET", self.PATH + "/"), 307)
+        self.assertEqual(self.status(app, "HEAD"), 200)  # The headers of the GET.
         for method in self.OTHERS:
-            with self.subTest(method=method):
-                self.assertEqual(self.status(app, method), 401)
+            if method != "HEAD":
+                with self.subTest(method=method):
+                    self.assertEqual(self.status(app, method), 405)
 
     def test_without_debug_there_is_no_schema(self):
-        with override_settings(DEBUG=False):
+        with mock.patch.object(settings, "DEBUG", False):
             app = create_app()
         for method in ("GET", *self.OTHERS):
             with self.subTest(method=method):
-                self.assertEqual(self.status(app, method), 401)
+                self.assertEqual(self.status(app, method), 404)
         self.assertEqual(self.status(app, "GET", headers=self.bearer(self.admin)), 404)

@@ -4,28 +4,32 @@ secrecy, and the passwords set from the server."""
 import hashlib
 import json
 import logging
-import os
 import secrets
 from datetime import timedelta
-from io import StringIO
 from unittest import mock
 from urllib.parse import urlsplit
 
-from django.contrib.auth.hashers import (
-    MD5PasswordHasher,
-    PBKDF2PasswordHasher,
-    make_password,
-)
-from django.core.management import call_command
-from django.db.models import Q
-from django.test import override_settings
-from django.utils import timezone
+from sqlalchemy import update
+from sqlalchemy.orm import load_only
 
 from api.auth import COOKIE
+from config import settings
 from tests.browser import Browser
-from tests.support import PASSWORD, frozen_at, later, make_user, pkce_pair
+from tests.orm import rows
+from tests.support import (
+    PASSWORD,
+    db,
+    frozen_at,
+    later,
+    make_user,
+    pkce_pair,
+    run_command,
+    save,
+)
 from tests.test_sign_in import without_waiting
 from tests.world import WorldTestCase, database_rows, give_temporary_password
+from tirocinio_smart import clock, passwords
+from tirocinio_smart.db import new_session
 from tirocinio_smart.models import LoginSession, LoginThrottle, Role, User
 from tirocinio_smart.services.common import accounts, temporary_passwords
 
@@ -51,7 +55,7 @@ class PasswordTestCase(WorldTestCase):
         return self.ok(self.admin, "POST", path)
 
     def stored(self, user=None):
-        return User.objects.get(pk=(user or self.trainee).pk)
+        return rows(User).get(pk=(user or self.trainee).pk)
 
     def assert_no_access(self, response):
         self.assertEqual(list(response.cookies), [])
@@ -65,7 +69,7 @@ class TemporarySignInTests(PasswordTestCase):
         response = self.login(temporary, browser=browser)
         self.assert_problem(response, 403, "PASSWORD_CHANGE_REQUIRED")
         self.assert_no_access(response)
-        self.assertFalse(LoginSession.objects.filter(user=self.trainee).exists())
+        self.assertFalse(rows(LoginSession).filter(user=self.trainee).exists())
         location = self.authorize(pkce_pair()[1], browser=browser)["Location"]
         self.assertEqual(urlsplit(location).path, "/accedi")
 
@@ -83,8 +87,8 @@ class TemporarySignInTests(PasswordTestCase):
         browser = Browser()
         tokens = self.tokens_for(self.trainee, browser)
         code = self.code_from_session(browser)
-        User.objects.filter(pk=self.trainee.pk).update(
-            temporary_password_expires_at=timezone.now() + timedelta(days=1)
+        rows(User).filter(pk=self.trainee.pk).update(
+            temporary_password_expires_at=clock.now() + timedelta(days=1)
         )
         self.assertEqual(self.get_me(tokens["access_token"]).status_code, 401)
         self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
@@ -95,33 +99,35 @@ class TemporarySignInTests(PasswordTestCase):
     def test_the_upgrade_of_the_hash_does_not_make_it_final(self):
         give_temporary_password(self.trainee)
         expires = self.stored().temporary_password_expires_at
-        weak = make_password(PASSWORD, salt="a")  # A salt too short: rehashed at sign-in.
-        User.objects.filter(pk=self.trainee.pk).update(password=weak)
-        self.assert_problem(self.login(PASSWORD), 403, "PASSWORD_CHANGE_REQUIRED")
-        self.assertNotEqual(self.stored().password, weak)
-        self.assertEqual(self.stored().temporary_password_expires_at, expires)
+        rows(User).filter(pk=self.trainee.pk).update(password=passwords.hash_password(PASSWORD))
+        with mock.patch.object(settings, "PASSWORD_ITERATIONS", 2):  # Made with fewer.
+            self.assert_problem(self.login(PASSWORD), 403, "PASSWORD_CHANGE_REQUIRED")
+        stored = self.stored()
+        self.assertEqual(stored.temporary_password_expires_at, expires)
+        self.assertTrue(stored.password.startswith("pbkdf2_sha256$2$"), stored.password[:20])
+
+    def other_instance(self, user, *options):
+        """The user as read by another session, which does not see what happens afterwards."""
+        session = new_session()
+        self.addCleanup(session.close)
+        found = session.get(User, user.pk, options=options)
+        session.commit()
+        return session, found
 
     def test_an_old_instance_saved_does_not_cancel_the_expiry(self):
-        stale = self.stored()
+        session, stale = self.other_instance(self.trainee)
         temporary = give_temporary_password(self.stored())
         expires = self.stored().temporary_password_expires_at
         stale.first_name = "Marione"
-        stale.save(update_fields=["first_name"])
+        session.commit()
         self.assertEqual(self.stored().temporary_password_expires_at, expires)
-        old = self.stored()
+        session, old = self.other_instance(self.trainee)  # Read while temporary.
         chosen = self.stored()
         chosen.set_password(temporary)
-        User.objects.filter(pk=self.trainee.pk).update(temporary_password_expires_at=None)
-        old.save()  # Read while temporary: it must not make the password temporary again.
+        save(chosen)
+        old.last_name = "Rossini"
+        session.commit()
         self.assertIsNone(self.stored().temporary_password_expires_at)
-
-    def test_a_full_save_of_an_old_instance(self):
-        stale = self.stored()
-        give_temporary_password(self.stored())
-        expires = self.stored().temporary_password_expires_at
-        stale.first_name = "Marione"
-        stale.save()
-        self.assertEqual(self.stored().temporary_password_expires_at, expires)
 
 
 class FirstPasswordTests(PasswordTestCase):
@@ -154,9 +160,7 @@ class FirstPasswordTests(PasswordTestCase):
 
     def test_it_expires_after_seven_days(self):
         expires = self.stored().temporary_password_expires_at
-        self.assertAlmostEqual(
-            expires - timezone.now(), timedelta(days=7), delta=timedelta(minutes=1)
-        )
+        self.assertAlmostEqual(expires - clock.now(), timedelta(days=7), delta=timedelta(minutes=1))
         with frozen_at(expires):
             for response in (self.login(self.temporary), self.first(self.temporary)):
                 self.assert_problem(response, 403, "TEMPORARY_PASSWORD_EXPIRED")
@@ -183,16 +187,14 @@ class FirstPasswordTests(PasswordTestCase):
     def test_unknown_wrong_and_deactivated_answer_alike_with_the_same_work(self):
         make_user("off@ente.test", Role.PROMOTER_TUTOR, status="DISABLED")
         answers, work = [], []
-        real = MD5PasswordHasher.encode
+        real = passwords._derive
         for email, password in (
             (self.trainee.email, "wrong"),
             ("nobody@studenti.ente.test", self.temporary),
             ("off@ente.test", PASSWORD),
             ("not an email", "x"),
         ):
-            with mock.patch.object(
-                MD5PasswordHasher, "encode", autospec=True, side_effect=real
-            ) as encode:
+            with mock.patch.object(passwords, "_derive", side_effect=real) as encode:
                 response = self.first(password, email=email)
             self.assert_problem(response, 401, "INVALID_CREDENTIALS")
             answers.append((response.content, dict(response.headers)))
@@ -256,7 +258,9 @@ class FirstPasswordTests(PasswordTestCase):
 
     def test_a_twin_request_wins(self):
         self.meanwhile(
-            lambda: temporary_passwords.choose(self.trainee.email, self.temporary, NEW, "192.0.2.9")
+            lambda: temporary_passwords.choose(
+                db(), self.trainee.email, self.temporary, NEW, "192.0.2.9"
+            )
         )
         self.assertTrue(self.stored().check_password(NEW))
 
@@ -268,7 +272,7 @@ class FirstPasswordTests(PasswordTestCase):
 
     def test_a_deactivation_meanwhile(self):
         self.meanwhile(
-            lambda: User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
+            lambda: rows(User).filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
         )
         self.assertTrue(self.stored().check_password(self.temporary))
 
@@ -289,7 +293,7 @@ class NewTemporaryPasswordTests(PasswordTestCase):
                 self.assertEqual(self.exchange(*code).status_code, 400)
                 location = self.authorize(pkce_pair()[1], browser=browser)["Location"]
                 self.assertEqual(urlsplit(location).path, "/accedi")
-                self.assertFalse(LoginSession.objects.filter(user=user).exists())
+                self.assertFalse(rows(LoginSession).filter(user=user).exists())
                 response = self.first(made["temporaryPassword"], email=user.email)
                 self.assertEqual(response.status_code, 200, response.content)
 
@@ -321,9 +325,9 @@ class NewTemporaryPasswordTests(PasswordTestCase):
     def test_who_was_slowed_down_or_locked_out_of_the_change_can_go_on(self):
         for n in range(12):
             self.login("wrong", browser=Browser(f"198.51.100.{n}"))
-        self.assertGreater(accounts.login_delay(self.trainee.email), 0)
+        self.assertGreater(accounts.login_delay(db(), self.trainee.email), 0)
         self.reset()
-        self.assertEqual(accounts.login_delay(self.trainee.email), 0)
+        self.assertEqual(accounts.login_delay(db(), self.trainee.email), 0)
 
     def test_who_was_refused_for_too_many_attempts_uses_the_new_one_at_once(self):
         """What temporary_passwords is given for: a forgotten password, often tried too much."""
@@ -376,7 +380,7 @@ class UnlockTests(PasswordTestCase):
         for address in self.NETWORKS:
             response = self.login(temporary, browser=Browser(address))
             self.assert_problem(response, 403, "PASSWORD_CHANGE_REQUIRED")
-        self.assertEqual(accounts.login_delay(self.trainee.email), 0)
+        self.assertEqual(accounts.login_delay(db(), self.trainee.email), 0)
         browser = Browser(self.NETWORKS[0])
         self.assertEqual(self.first(temporary, browser=browser).status_code, 200)
         tokens = self.exchange(*self.code_from_session(browser)).json()
@@ -392,7 +396,7 @@ class UnlockTests(PasswordTestCase):
     def test_a_reactivation_too(self):
         self.lock_the_change(self.trainee)
         self.lock(self.trainee)
-        User.objects.filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
+        rows(User).filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
         path = f"/api/users/{self.trainee.id}/reactivate"
         self.assert_unlocked(self.ok(self.admin, "POST", path)["temporaryPassword"])
 
@@ -452,25 +456,28 @@ class UnlockTests(PasswordTestCase):
     def test_an_erased_trainee_leaves_no_counter(self):
         self.lock_the_change(self.trainee)
         self.lock(self.trainee)
-        before = set(LoginThrottle.objects.exclude(account="").values_list("pk", flat=True))
+        before = set(rows(LoginThrottle).exclude(account="").values_list("key", flat=True))
         self.assertEqual(len(before), len(self.NETWORKS) + 1)
         self.login("wrong", self.other_trainee.email)
-        kept = set(LoginThrottle.objects.values_list("pk", flat=True)) - before
+        kept = set(rows(LoginThrottle).values_list("key", flat=True)) - before
 
         path = f"/api/users/{self.trainee.id}/erase"
         self.ok(self.admin, "POST", path, {"confirmEmail": self.trainee.email}, 204)
 
         # Left: the counters of the addresses and those of the other account. The one that only
         # measures the delay of the erased account is gone too.
-        left = set(LoginThrottle.objects.values_list("pk", flat=True))
+        left = set(rows(LoginThrottle).values_list("key", flat=True))
         self.assertEqual(left & before, set())
         self.assertLessEqual(left, kept)
         digest = hashlib.sha256(f"user:{self.trainee.pk}".encode()).hexdigest()
-        self.assertFalse(LoginThrottle.objects.filter(Q(pk=digest) | Q(account=digest)).exists())
+        self.assertFalse(rows(LoginThrottle).filter(key=digest).exists())
+        self.assertFalse(rows(LoginThrottle).filter(account=digest).exists())
 
 
 class SaveOfAnOldInstanceTests(PasswordTestCase):
-    """A full save must not put back a password that somebody else has replaced."""
+    """Saving an object read earlier must not put back a password that somebody else replaced."""
+
+    other_instance = TemporarySignInTests.other_instance
 
     def assert_kept(self, temporary):
         self.assertTrue(self.stored().check_password(temporary))
@@ -478,37 +485,36 @@ class SaveOfAnOldInstanceTests(PasswordTestCase):
         self.assert_problem(self.login(PASSWORD), 401, "INVALID_CREDENTIALS")
 
     def test_read_before_a_reset(self):
-        for how, read in (
-            ("get", self.stored),
-            ("only", lambda: User.objects.only("pk", "email", "status").get(pk=self.trainee.pk)),
-            ("created", lambda: self.trainee),
-        ):
+        partial = load_only(User.email, User.status)
+        for how, options in (("whole", ()), ("only", (partial,))):
             with self.subTest(how=how):
-                User.objects.filter(pk=self.trainee.pk).update(
+                rows(User).filter(pk=self.trainee.pk).update(
                     password=self.trainee.password, temporary_password_expires_at=None
                 )
-                stale = read()
+                session, stale = self.other_instance(self.trainee, *options)
                 temporary = give_temporary_password(self.stored())
                 stale.first_name = "Marione"
-                stale.save()
+                session.commit()
                 self.assert_kept(temporary)
 
     def test_saved_twice(self):
-        stale = self.stored()
+        session, stale = self.other_instance(self.trainee)
         stale.set_password(OTHER)
-        stale.save()
+        session.commit()
         temporary = give_temporary_password(self.stored())
-        stale.save()
+        session.add(stale)
+        session.commit()
         self.assert_kept(temporary)
 
     def test_read_again_with_refresh_before_a_reset(self):
-        stale = self.stored()
+        session, stale = self.other_instance(self.trainee)
         other = self.stored()
         other.set_password(OTHER)
-        other.save()
-        stale.refresh_from_db()
+        save(other)
+        session.refresh(stale)
+        session.commit()
         temporary = give_temporary_password(self.stored())
-        stale.save()
+        session.commit()
         self.assertTrue(self.stored().check_password(temporary))
         self.assert_problem(self.login(OTHER), 401, "INVALID_CREDENTIALS")
 
@@ -517,36 +523,127 @@ class SaveOfAnOldInstanceTests(PasswordTestCase):
             user.set_password(OTHER)
 
         def assign(user):
-            user.password = make_password(OTHER)
+            user.password = passwords.hash_password(OTHER)
+
+        def unusable(user):
+            user.set_password(None)
 
         for change, check in (
             (set_password, lambda user: user.check_password(OTHER)),
             (assign, lambda user: user.check_password(OTHER)),
-            (User.set_unusable_password, lambda user: not user.has_usable_password()),
+            (unusable, lambda user: user.password == passwords.UNUSABLE),
         ):
-            for read in (self.stored, lambda: make_user(f"{secrets.token_hex(4)}@ente.test")):
-                with self.subTest(change=change.__name__):
-                    user = read()
-                    change(user)
-                    user.save()
-                    self.assertTrue(check(User.objects.get(pk=user.pk)))
+            with self.subTest(change=change.__name__):
+                session, user = self.other_instance(make_user(f"{secrets.token_hex(4)}@ente.test"))
+                change(user)
+                session.commit()
+                self.assertTrue(check(rows(User).get(pk=user.pk)))
 
     def test_the_upgrade_of_the_hash_at_sign_in(self):
-        hasher = "django.contrib.auth.hashers.PBKDF2PasswordHasher"
-        with override_settings(PASSWORD_HASHERS=[hasher]):
-            with mock.patch.object(PBKDF2PasswordHasher, "iterations", 1000):
-                user = self.stored()
-                user.set_password(PASSWORD)
-                user.save()
-            before = self.stored().password
-            with mock.patch.object(PBKDF2PasswordHasher, "iterations", 2000):
-                browser = Browser()
-                self.assertEqual(self.login(PASSWORD, browser=browser).status_code, 200)
-                upgraded = self.stored().password
-                self.assertNotEqual(upgraded, before)
-                self.assertTrue(upgraded.startswith("pbkdf2_sha256$2000$"), upgraded[:20])
-                self.assertEqual(self.login(PASSWORD).status_code, 200)
-                self.assertEqual(self.exchange(*self.code_from_session(browser)).status_code, 200)
+        """A hash made with fewer iterations than today's is made again when its owner signs in."""
+        before = self.stored().password
+        with mock.patch.object(settings, "PASSWORD_ITERATIONS", 2):
+            browser = Browser()
+            self.assertEqual(self.login(PASSWORD, browser=browser).status_code, 200)
+            upgraded = self.stored().password
+            self.assertNotEqual(upgraded, before)
+            self.assertTrue(upgraded.startswith("pbkdf2_sha256$2$"), upgraded[:20])
+            self.assertEqual(self.login(PASSWORD).status_code, 200)
+            self.assertEqual(self.exchange(*self.code_from_session(browser)).status_code, 200)
+
+
+class HashUpgradeTests(PasswordTestCase):
+    """The hash made again at sign-in, when the cost has been raised since."""
+
+    def costing(self, iterations):
+        return mock.patch.object(settings, "PASSWORD_ITERATIONS", iterations)
+
+    def set_cost(self, iterations, password=PASSWORD):
+        with self.costing(iterations):
+            encoded = passwords.hash_password(password)
+        rows(User).filter(pk=self.trainee.pk).update(password=encoded)
+        return self.stored().password
+
+    def test_equal_or_greater_iterations_are_left_as_they_are(self):
+        for stored in (3, 4):
+            with self.subTest(stored=stored):
+                before = self.set_cost(stored)
+                with self.costing(3):
+                    self.assertEqual(self.login(PASSWORD).status_code, 200)
+                self.assertEqual(self.stored().password, before)
+
+    def test_a_wrong_password_and_a_deactivated_account_change_nothing(self):
+        before = self.set_cost(1)
+        with self.costing(2):
+            self.assert_problem(self.login("wrong"), 401, "INVALID_CREDENTIALS")
+            rows(User).filter(pk=self.trainee.pk).update(status=User.Status.DISABLED)
+            self.assert_problem(self.login(PASSWORD), 401, "INVALID_CREDENTIALS")
+        self.assertEqual(self.stored().password, before)
+
+    def test_the_epoch_and_the_sign_ins_stay(self):
+        browser = Browser()
+        tokens = self.tokens_for(self.trainee, browser)
+        code = self.code_from_session(browser)
+        epoch = self.stored().session_epoch
+        with self.costing(2):
+            self.assertEqual(self.login(PASSWORD).status_code, 200)
+            self.assertTrue(self.stored().password.startswith("pbkdf2_sha256$2$"))
+            self.assertEqual(self.stored().session_epoch, epoch)
+            self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
+            self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 200)
+            self.assertEqual(self.exchange(*code).status_code, 200)
+            self.assertEqual(self.exchange(*self.code_from_session(browser)).status_code, 200)
+
+    def changed_before_the_upgrade(self, values):
+        """Somebody else writes the user after the password has been verified and before the new
+        hash is saved. On the session of the request: SQLite has one writer."""
+        real = accounts._upgrade_hash
+        done = []
+
+        def change_then_upgrade(session, user, password):
+            done.append(True)
+            statement = update(User).where(User.id == user.id)
+            statement = statement.values(session_epoch=User.session_epoch + 1, **values)
+            session.execute(statement.execution_options(synchronize_session=False))
+            session.commit()
+            real(session, user, password)
+
+        patcher = mock.patch.object(accounts, "_upgrade_hash", change_then_upgrade)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return done
+
+    def assert_no_sign_in(self, response, browser):
+        """Refused, or a cookie that opens nothing."""
+        if response.status_code == 200:
+            location = self.authorize(pkce_pair()[1], browser=browser)["Location"]
+            self.assertEqual(urlsplit(location).path, "/accedi", "signed in with the old one")
+
+    def test_a_password_changed_meanwhile_is_not_overwritten(self):
+        self.set_cost(1)
+        new = passwords.hash_password(OTHER)
+        done = self.changed_before_the_upgrade({"password": new})
+        browser = Browser()
+        with self.costing(2):
+            response = self.login(PASSWORD, browser=browser)
+        self.assertEqual(done, [True])
+        self.assertEqual(self.stored().password, new)
+        self.assert_no_sign_in(response, browser)
+
+    def test_a_new_temporary_password_meanwhile_is_not_replaced_by_the_old_owner(self):
+        """The same with `first-password`, which overwrites the password it was given."""
+        temporary = give_temporary_password(self.trainee)
+        self.set_cost(1, temporary)
+        rows(User).filter(pk=self.trainee.pk).update(
+            temporary_password_expires_at=clock.now() + timedelta(days=1)
+        )
+        newer = passwords.hash_password(OTHER)
+        done = self.changed_before_the_upgrade({"password": newer})
+        with self.costing(2):
+            response = self.first(temporary)
+        self.assertEqual(done, [True])
+        self.assertEqual(self.stored().password, newer)
+        self.assert_problem(response, 401, "INVALID_CREDENTIALS")
 
 
 class SecrecyTests(PasswordTestCase):
@@ -580,8 +677,8 @@ class SecrecyTests(PasswordTestCase):
         given = []
         real = temporary_passwords.issue
 
-        def issue(user):
-            given.append(real(user))
+        def issue(session, user):
+            given.append(real(session, user))
             return given[-1]
 
         with (
@@ -603,26 +700,15 @@ class ServerPasswordTests(PasswordTestCase):
 
     def test_changepassword(self):
         temporary = give_temporary_password(self.admin)
-        with mock.patch(
-            "django.contrib.auth.management.commands.changepassword.getpass.getpass",
-            return_value=NEW,
-        ):
-            call_command("changepassword", self.admin.email, stdout=StringIO())
+        run_command("changepassword", self.admin.email, passwords=[NEW, NEW])
         self.assertFalse(self.stored(self.admin).must_change_password)
         self.assertEqual(self.login(NEW, self.admin.email).status_code, 200)
         self.assertEqual(self.login(temporary, self.admin.email).status_code, 401)
 
     def test_createsuperuser(self):
         password = secrets.token_urlsafe(16)
-        with mock.patch.dict(os.environ, {"DJANGO_SUPERUSER_PASSWORD": password}):
-            call_command(
-                "createsuperuser",
-                interactive=False,
-                email="root@ente.test",
-                first_name="A",
-                last_name="B",
-                stdout=StringIO(),
-            )
-        user = User.objects.get(email="root@ente.test")
+        answers = ["root@ente.test", "A", "B"]
+        run_command("createsuperuser", answers=answers, passwords=[password, password])
+        user = rows(User).get(email="root@ente.test")
         self.assertEqual((user.role, user.must_change_password), (Role.ADMIN, False))
         self.assertEqual(self.login(password, user.email).status_code, 200)

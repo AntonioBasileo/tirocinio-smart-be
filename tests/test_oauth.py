@@ -1,29 +1,44 @@
 """The OAuth2 server, sign-out from every device, automatic sign-outs and their races."""
 
+from contextlib import contextmanager
 from datetime import timedelta
 from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from django.utils import timezone
-from oauth2_provider.models import (
-    get_access_token_model,
-    get_application_model,
-    get_refresh_token_model,
+from oauthlib.oauth2.rfc6749.endpoints import (
+    AuthorizationEndpoint,
+    RevocationEndpoint,
+    TokenEndpoint,
 )
+from sqlalchemy import event, update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import load_only
 
 from api.auth import COOKIE
 from tests.browser import Browser
+from tests.orm import failing_insert, listening, rows
 from tests.support import (
     CLIENT_ID,
     FORM,
     PASSWORD,
     REDIRECT_URI,
     OAuthTestCase,
+    db,
     make_user,
     pkce_pair,
+    save,
 )
-from tirocinio_smart import oauth
-from tirocinio_smart.models import CodeLogin, LoginSession, Role, User
+from tirocinio_smart import clock, oauth
+from tirocinio_smart.db import AppSession, engine, new_session
+from tirocinio_smart.models import (
+    AccessToken,
+    AuthorizationCode,
+    LoginSession,
+    OAuthClient,
+    RefreshToken,
+    Role,
+    User,
+)
 from tirocinio_smart.services.common.accounts import sign_out_everywhere
 
 ISSUER = "https://app.example.test"
@@ -43,7 +58,7 @@ class AuthorizationCodeFlowTests(OAuthTestCase):
     def assert_no_token(self, response):
         self.assertIn(response.status_code, (400, 401), response.content)
         self.assertNotIn(b"access_token", response.content)
-        self.assertFalse(get_access_token_model().objects.exists())
+        self.assertFalse(rows(AccessToken).exists())
 
     def test_without_the_cookie_it_goes_through_the_angular_sign_in_and_back(self):
         verifier, challenge = pkce_pair()
@@ -99,23 +114,21 @@ class AuthorizationCodeFlowTests(OAuthTestCase):
 
     def test_codes_and_tokens_are_not_stored_in_clear(self):
         code, verifier = self.obtain_code(self.user)
-        self.assertNotIn(code, str(list(CodeLogin.objects.values())))
+        self.assertNotIn(code, str(list(rows(AuthorizationCode).values())))
         tokens = self.exchange(code, verifier).json()
-        stored = str(list(get_access_token_model().objects.values()))
-        stored += str(list(get_refresh_token_model().objects.values()))
+        stored = str(list(rows(AccessToken).values()))
+        stored += str(list(rows(RefreshToken).values()))
         self.assertNotIn(tokens["access_token"], stored)
         self.assertNotIn(tokens["refresh_token"], stored)
         cookie = self.client.cookies[COOKIE].value
-        self.assertNotIn(cookie, str(list(LoginSession.objects.values())))
+        self.assertNotIn(cookie, str(list(rows(LoginSession).values())))
 
     def test_code_is_single_use_and_lasts_60_seconds(self):
         code, verifier = self.obtain_code(self.user)
         self.assertEqual(self.exchange(code, verifier).status_code, 200)
         self.assertEqual(self.exchange(code, verifier).json(), {"error": "invalid_grant"})
         late = self.code_from_session()
-        with mock.patch(
-            "django.utils.timezone.now", return_value=timezone.now() + timedelta(seconds=61)
-        ):
+        with mock.patch.object(clock, "now", return_value=clock.now() + timedelta(seconds=61)):
             self.assertEqual(self.exchange(*late).status_code, 400)
 
     def test_missing_or_wrong_verifier(self):
@@ -378,24 +391,18 @@ class TokenLifecycleTests(OAuthTestCase):
         self.assertEqual(self.get_me(self.tokens["access_token"]).status_code, 401)
 
     def test_expired_scope_and_client_are_checked(self):
-        model = get_application_model()
-        other = model.objects.create(
-            client_id="other",
-            client_type=model.CLIENT_PUBLIC,
-            authorization_grant_type=model.GRANT_AUTHORIZATION_CODE,
-            redirect_uris=REDIRECT_URI,
-        )
-        tokens = get_access_token_model().objects
-        original = tokens.get()
+        save(OAuthClient(client_id="other", name="Other", redirect_uris=REDIRECT_URI))
+        original = rows(AccessToken).get()
+        restore = {name: getattr(original, name) for name in ("expires_at", "scope", "client_id")}
         for change in (
-            {"expires": timezone.now() - timedelta(seconds=1)},
+            {"expires_at": clock.now() - timedelta(seconds=1)},
             {"scope": "other"},
-            {"application": other},
+            {"client_id": "other"},
         ):
             with self.subTest(change=list(change)):
-                tokens.update(**change)
+                rows(AccessToken).update(**change)
                 self.assertEqual(self.get_me(self.tokens["access_token"]).status_code, 401)
-                original.save()
+                rows(AccessToken).update(**restore)
                 self.assertEqual(self.get_me(self.tokens["access_token"]).status_code, 200)
 
 
@@ -462,7 +469,7 @@ class SignOutTests(Devices):
         for name, token in (("nothing", None), ("garbage", "not-a-token")):
             with self.subTest(name):
                 self.assert_problem(Browser().sign_out(token), 401, "UNAUTHENTICATED")
-        get_access_token_model().objects.update(expires=timezone.now() - timedelta(seconds=1))
+        rows(AccessToken).update(expires_at=clock.now() - timedelta(seconds=1))
         self.assert_problem(
             Browser().sign_out(self.laptop_tokens["access_token"]), 401, "UNAUTHENTICATED"
         )
@@ -473,57 +480,61 @@ class AutomaticSignOutTests(Devices):
     """A deactivation or a new password, however it is written."""
 
     def reactivate(self):
-        User.objects.filter(pk=self.user.pk).update(status=User.Status.ACTIVE)
+        rows(User).filter(pk=self.user.pk).update(status=User.Status.ACTIVE)
 
-    def deactivate_with_save(self, update_fields):
-        user = User.objects.get(pk=self.user.pk)
+    def deactivate_with_save(self, *options):
+        user = db().get(User, self.user.pk, options=options, populate_existing=True)
         user.status = User.Status.DISABLED
-        user.save(update_fields=update_fields)
+        db().commit()
         self.assert_tokens_dead()
         self.reactivate()
         self.assert_signed_out_everywhere()
 
     def test_deactivation_with_save(self):
-        self.deactivate_with_save(None)
+        self.deactivate_with_save()
 
     def test_deactivation_with_save_of_some_fields(self):
-        self.deactivate_with_save(["status"])
+        db().expunge_all()
+        self.deactivate_with_save(load_only(User.status))
 
     def test_deactivation_with_queryset_update(self):
-        User.objects.filter(pk=self.user.pk).update(status=User.Status.DISABLED)
+        rows(User).filter(pk=self.user.pk).update(status=User.Status.DISABLED)
         self.assert_tokens_dead()
         self.reactivate()
         self.assert_signed_out_everywhere()
 
     def test_deactivation_with_bulk_update(self):
-        user = User.objects.get(pk=self.user.pk)
-        user.status = User.Status.DISABLED
-        User.objects.bulk_update([user], ["status"])
+        db().execute(update(User), [{"id": self.user.pk, "status": User.Status.DISABLED}])
+        db().commit()
+        self.assert_tokens_dead()
         self.reactivate()
         self.assert_signed_out_everywhere()
 
     def test_new_password_with_save(self):
-        user = User.objects.get(pk=self.user.pk)
+        user = rows(User).get(pk=self.user.pk)
         user.set_password("another long password " + PASSWORD)
-        user.save()
+        save(user)
         self.assert_signed_out_everywhere()
 
     def test_new_password_with_queryset_update(self):
-        User.objects.filter(pk=self.user.pk).update(password="!unusable")  # noqa: S106
+        rows(User).filter(pk=self.user.pk).update(password="!unusable")  # noqa: S106
         self.assert_signed_out_everywhere()
 
     def test_an_instance_read_before_a_sign_out_does_not_revive_it(self):
-        stale = User.objects.get(pk=self.user.pk)
+        session = new_session()
+        self.addCleanup(session.close)
+        stale = session.get(User, self.user.pk)
+        session.commit()
         self.client.sign_out()
         stale.first_name = "Marione"
-        stale.save()
+        session.commit()
         self.assert_signed_out_everywhere()
 
     def test_other_changes_keep_the_sign_ins(self):
-        user = User.objects.get(pk=self.user.pk)
+        user = rows(User).get(pk=self.user.pk)
         user.first_name = "Marione"
-        user.save()
-        User.objects.filter(pk=self.user.pk).update(last_name="Bianchi")
+        save(user)
+        rows(User).filter(pk=self.user.pk).update(last_name="Bianchi")
         self.assertEqual(self.get_me(self.laptop_tokens["access_token"]).status_code, 200)
         self.assertEqual(self.refresh(self.phone_tokens["refresh_token"]).status_code, 200)
 
@@ -541,7 +552,9 @@ class RaceTests(OAuthTestCase):
         def validate_then_sign_out(validator, *args, **kwargs):
             valid = original(validator, *args, **kwargs)
             self.assertTrue(valid)
-            sign_out_everywhere(User.objects.get(pk=self.user.pk))
+            # On the session of the request: SQLite has one writer.
+            session = validator.session
+            sign_out_everywhere(session, session.get(User, self.user.pk))
             return valid
 
         return mock.patch.object(
@@ -573,13 +586,108 @@ class RaceTests(OAuthTestCase):
         self.sign_in(self.user.email)
         original = oauth.authorization_redirect
 
-        def sign_out_then_issue(request, login):
-            sign_out_everywhere(User.objects.get(pk=self.user.pk))
-            return original(request, login)
+        def sign_out_then_issue(session, request, login):
+            sign_out_everywhere(session, session.get(User, self.user.pk))
+            return original(session, request, login)
 
         with mock.patch.object(oauth, "authorization_redirect", sign_out_then_issue):
             code = self.code_from_session()
         self.assert_refused(self.exchange(*code))
+
+
+class PurgeTests(OAuthTestCase):
+    """The ended codes and tokens are purged apart, before a new code is saved."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = make_user()
+        self.assertEqual(self.sign_in(self.user.email).status_code, 200)
+
+    def test_committed_before_the_code_is_inserted(self):
+        order = []
+
+        def statement(_connection, _cursor, sql, *_):
+            words = sql.split()
+            if words[0] in ("DELETE", "INSERT"):
+                order.append((words[0], words[2].removeprefix("tirocinio_smart_")))
+
+        def committed(_connection):
+            order.append("COMMIT")
+
+        for name, listener in (("before_cursor_execute", statement), ("commit", committed)):
+            event.listen(engine(), name, listener)
+            self.addCleanup(event.remove, engine(), name, listener)
+        self.code_from_session()
+        purged = [("DELETE", n) for n in ("authorizationcode", "accesstoken", "refreshtoken")]
+        start = order.index(purged[0])
+        self.assertEqual(
+            order[start : start + 5], [*purged, "COMMIT", ("INSERT", "authorizationcode")]
+        )
+
+    def test_a_purge_the_database_refuses_does_not_stop_the_code(self):
+        failure = OperationalError("DELETE " + PASSWORD, {}, Exception(PASSWORD))
+        with (
+            mock.patch.object(oauth, "purge_ended", side_effect=failure),
+            self.assertLogs("tirocinio_smart.oauth", "WARNING") as logs,
+        ):
+            code = self.code_from_session()
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            ["Purge of the ended tokens failed: OperationalError"],
+        )
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertEqual(self.exchange(*code).status_code, 200)
+
+
+class AtomicityTests(OAuthTestCase):
+    """A write the database refuses leaves codes and tokens as they were."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = make_user()
+
+    def refused(self, request):
+        with self.assertLogs(level="ERROR"):
+            response = request()
+        self.assertEqual(response.status_code, 500, response.content)
+        self.assertNotIn(b"access_token", response.content)
+
+    def test_issuing_a_code(self):
+        self.sign_in(self.user.email)
+        with failing_insert(AuthorizationCode):
+            self.refused(lambda: self.authorize(pkce_pair()[1]))
+        self.assertFalse(rows(AuthorizationCode).exists())
+
+    def test_exchanging_a_code(self):
+        code = self.obtain_code(self.user)
+        with failing_insert(RefreshToken):
+            self.refused(lambda: self.exchange(*code))
+        self.assertFalse(rows(AccessToken).exists())
+        self.assertEqual(self.exchange(*code).status_code, 200)
+
+    def test_rotating_a_refresh_token(self):
+        tokens = self.tokens_for(self.user)
+        with failing_insert(RefreshToken):
+            self.refused(lambda: self.refresh(tokens["refresh_token"]))
+        self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
+        self.assertEqual(rows(AccessToken).count(), 1)
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 200)
+
+    def test_revoking_a_family(self):
+        tokens = self.tokens_for(self.user)
+        new = self.refresh(tokens["refresh_token"]).json()
+
+        # The access tokens are deleted first, then the refresh tokens are updated: this fails.
+        def fail(state):
+            if state.is_update and state.statement.entity_description["entity"] is RefreshToken:
+                raise RuntimeError
+
+        with listening(AppSession, "do_orm_execute", fail):
+            self.refused(lambda: self.refresh(tokens["refresh_token"]))
+        self.assertEqual(self.get_me(new["access_token"]).status_code, 200)
+        self.assertEqual(rows(RefreshToken).filter(revoked_at=None).count(), 1)
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
+        self.assertEqual(self.get_me(new["access_token"]).status_code, 401)
 
 
 class ErrorLogTests(OAuthTestCase):
@@ -587,15 +695,17 @@ class ErrorLogTests(OAuthTestCase):
 
     SECRET = "s3cr3t-code mario@ente.test"  # noqa: S105  (not a secret)
 
+    @contextmanager
     def failing(self):
-        core = mock.Mock()
-        for name in (
-            "create_token_response",
-            "create_revocation_response",
-            "validate_authorization_request",
+        error = ValueError(self.SECRET)
+        with (
+            mock.patch.object(TokenEndpoint, "create_token_response", side_effect=error),
+            mock.patch.object(RevocationEndpoint, "create_revocation_response", side_effect=error),
+            mock.patch.object(
+                AuthorizationEndpoint, "validate_authorization_request", side_effect=error
+            ),
         ):
-            getattr(core, name).side_effect = ValueError(self.SECRET)
-        return mock.patch.object(oauth, "get_oauthlib_core", return_value=core)
+            yield
 
     def test_token_revocation_and_authorize(self):
         browser = Browser()

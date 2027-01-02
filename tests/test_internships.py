@@ -1,7 +1,7 @@
 """The states of an internship, the removal of waiting requests and the counts."""
 
-from unittest import mock
-
+from tests.orm import failing_insert, reload, remove, rows
+from tests.support import save
 from tests.world import WorldTestCase, make_offer, make_trainee, offer_body
 from tirocinio_smart.models import (
     HostOrganization,
@@ -110,9 +110,9 @@ class StateTests(WorldTestCase):
         self.request()
         refused("INTERNSHIP_ALREADY_OPEN")
         self.host_organization.agreement_status = "INACTIVE"
-        self.host_organization.save()
+        save(self.host_organization)
         refused("OFFER_NOT_AVAILABLE", user=self.other_trainee)
-        self.assertEqual(Internship.objects.count(), 1)
+        self.assertEqual(rows(Internship).count(), 1)
 
     def test_which_refusal_comes_first(self):
         def refused(code, offer, user=None):
@@ -124,12 +124,12 @@ class StateTests(WorldTestCase):
         refused("PROMOTER_TUTOR_REQUIRED", closed, lonely)
         self.request()
         refused("OFFER_NOT_AVAILABLE", closed)
-        User.objects.filter(pk=self.promoter_tutor.pk).update(status="DISABLED")
+        rows(User).filter(pk=self.promoter_tutor.pk).update(status="DISABLED")
         refused("PROMOTER_TUTOR_REQUIRED", self.offer)
 
     def test_no_approval_with_a_closed_offer_or_without_agreement(self):
         waiting = self.internship("PENDING_HOST")
-        Offer.objects.filter(pk=self.offer.pk).update(status="CLOSED")
+        rows(Offer).filter(pk=self.offer.pk).update(status="CLOSED")
         self.refused_action(self.host_tutor, waiting.id, "approve", "OFFER_NOT_AVAILABLE")
 
     def test_the_second_step_checks_the_offer_and_the_agreement_again(self):
@@ -140,11 +140,11 @@ class StateTests(WorldTestCase):
         ):
             with self.subTest(model=model.__name__):
                 # Directly: the endpoints would remove the request.
-                model.objects.update(**{field: broken})
+                rows(model).update(**{field: broken})
                 self.refused_action(
                     self.promoter_tutor, waiting.id, "approve", "OFFER_NOT_AVAILABLE"
                 )
-                model.objects.update(**{field: sound})
+                rows(model).update(**{field: sound})
         self.assertEqual(self.act(self.promoter_tutor, waiting.id, "approve")["status"], "ACTIVE")
 
     def test_the_promoter_tutor_changed_between_the_request_and_the_activation(self):
@@ -158,7 +158,7 @@ class StateTests(WorldTestCase):
             (active["status"], active["promoterTutor"]["id"]),
             ("ACTIVE", str(self.other_promoter_tutor.id)),
         )
-        stored = Internship.objects.get(pk=made["id"])
+        stored = rows(Internship).get(pk=made["id"])
         self.assertEqual(stored.promoter_tutor_id, self.other_promoter_tutor.pk)
 
     def test_the_required_hours_are_those_of_the_request(self):
@@ -197,7 +197,7 @@ class RemovedRequestTests(WorldTestCase):
         return self.ok(self.admin, "PUT", path, {"status": "INACTIVE"})
 
     def assert_removed(self):
-        kept = set(Internship.objects.values_list("pk", flat=True))
+        kept = set(rows(Internship).values_list("pk", flat=True))
         self.assertEqual(kept, {self.running.pk, self.refused_before.pk})
         for internship, user, trainee in (
             (self.waiting, self.host_tutor, self.trainee),
@@ -221,12 +221,12 @@ class RemovedRequestTests(WorldTestCase):
                 (
                     "INTERNSHIP_REQUEST_REMOVED",
                     None,
-                    Offer.objects.get(pk=self.offer.pk).title,
+                    rows(Offer).get(pk=self.offer.pk).title,
                     "Acme",
                     None,
                 ),
             )
-        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(rows(Notification).count(), 2)
 
     def assert_can_ask_again(self):
         other = make_offer(self.other_host_organization)
@@ -243,7 +243,7 @@ class RemovedRequestTests(WorldTestCase):
         self.close()
         self.assert_removed()
         self.close()  # Again: nobody is told twice.
-        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(rows(Notification).count(), 2)
         self.assert_can_ask_again()
 
     def test_closing_an_offer_by_the_administrator(self):
@@ -253,50 +253,44 @@ class RemovedRequestTests(WorldTestCase):
 
     def test_ending_an_agreement_is_all_or_nothing(self):
         with (
-            mock.patch(
-                "tirocinio_smart.services.common.catalog.Notification.objects.bulk_create",
-                side_effect=RuntimeError,
-            ),
+            failing_insert(Notification),
             self.assertLogs("api.main", "ERROR"),
         ):
             path = f"/api/host-organizations/{self.host_organization.id}/agreement"
             self.ok(self.admin, "PUT", path, {"status": "INACTIVE"}, 500)
-        self.host_organization.refresh_from_db()
+        reload(self.host_organization)
         self.assertEqual(self.host_organization.agreement_status, "ACTIVE")
-        self.assertEqual(Internship.objects.count(), 4)
-        self.assertFalse(Notification.objects.exists())
+        self.assertEqual(rows(Internship).count(), 4)
+        self.assertFalse(rows(Notification).exists())
 
     def test_ending_an_agreement(self):
         elsewhere = make_offer(self.other_host_organization)
         trainee = make_trainee("s5@studenti.ente.test", "0512100005", self.promoter_tutor)
         untouched = self.internship("PENDING_HOST", trainee, offer=elsewhere)
         self.disable_agreement()
-        self.assertTrue(Internship.objects.filter(pk=untouched.pk).exists())
-        untouched.delete()
+        self.assertTrue(rows(Internship).filter(pk=untouched.pk).exists())
+        remove(untouched)
         self.assert_removed()
         self.disable_agreement()
-        self.assertEqual(Notification.objects.count(), 2)
+        self.assertEqual(rows(Notification).count(), 2)
         self.assert_can_ask_again()
         # Enabling it again does not bring anything back.
         path = f"/api/host-organizations/{self.host_organization.id}/agreement"
         self.ok(self.admin, "PUT", path, {"status": "ACTIVE"})
-        self.assertEqual(Internship.objects.filter(trainee=self.other_trainee).count(), 0)
+        self.assertEqual(rows(Internship).filter(trainee=self.other_trainee).count(), 0)
 
     def test_all_or_nothing(self):
         for action in (lambda: self.close(500), None):
             if action is None:
                 break
             with (
-                mock.patch(
-                    "tirocinio_smart.services.common.catalog.Notification.objects.bulk_create",
-                    side_effect=RuntimeError,
-                ),
+                failing_insert(Notification),
                 self.assertLogs("api.main", "ERROR"),
             ):
                 action()
-        self.assertEqual(Internship.objects.count(), 4)
-        self.assertEqual(Offer.objects.get(pk=self.offer.pk).status, "OPEN")
-        self.assertFalse(Notification.objects.exists())
+        self.assertEqual(rows(Internship).count(), 4)
+        self.assertEqual(rows(Offer).get(pk=self.offer.pk).status, "OPEN")
+        self.assertFalse(rows(Notification).exists())
 
     def test_the_counts_before_confirming(self):
         offer = f"/api/offers/{self.offer.id}/pending-requests"
@@ -305,11 +299,11 @@ class RemovedRequestTests(WorldTestCase):
         self.assertEqual(self.ok(self.admin, "GET", host_organization), {"count": 2})
         # Both waiting steps have reached the host tutor of the offer.
         self.assertEqual(self.ok(self.host_tutor, "GET", offer), {"count": 2})
-        self.assertEqual(Internship.objects.count(), 4)
+        self.assertEqual(rows(Internship).count(), 4)
         other = f"/api/host-organizations/{self.other_host_organization.id}/pending-requests"
         self.assertEqual(self.ok(self.admin, "GET", other), {"count": 0})
 
     def test_trainees_keep_their_profile_promoter_tutor(self):
         self.close()
-        promoter_tutor = TraineeProfile.objects.get(user=self.trainee).promoter_tutor_id
+        promoter_tutor = rows(TraineeProfile).get(user=self.trainee).promoter_tutor_id
         self.assertEqual(promoter_tutor, self.promoter_tutor.pk)

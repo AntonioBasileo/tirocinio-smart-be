@@ -2,7 +2,8 @@
 
 from datetime import UTC, date, datetime, timedelta
 
-from tests.support import frozen_at
+from tests.orm import reload, rows
+from tests.support import frozen_at, save
 from tests.world import WorldTestCase, entry_body, make_entry
 from tirocinio_smart.models import Internship, Notification, RegisterEntry
 
@@ -84,7 +85,7 @@ class EntryTests(RegisterTestCase):
         self.add("08:00", "09:00")  # Touching.
         self.add("11:00", "12:00")
         self.add("09:00", "11:00", day=date(2026, 3, 11))
-        self.assertEqual(RegisterEntry.objects.count(), 4)
+        self.assertEqual(rows(RegisterEntry).count(), 4)
 
     def test_a_change_cannot_overlap_another_but_can_overlap_itself(self):
         first = self.add("09:00", "11:00")
@@ -104,7 +105,7 @@ class EntryTests(RegisterTestCase):
         ):
             with self.subTest(code=code, body=body):
                 self.refused(self.trainee, "POST", self.entries, 422, code, body)
-        self.assertFalse(RegisterEntry.objects.exists())
+        self.assertFalse(rows(RegisterEntry).exists())
 
     def test_today_is_the_italian_day(self):
         self.bearer(self.trainee)
@@ -137,7 +138,7 @@ class EntryTests(RegisterTestCase):
                     body,
                     field=field,
                 )
-        self.assertFalse(RegisterEntry.objects.exists())
+        self.assertFalse(rows(RegisterEntry).exists())
 
     def test_delete(self):
         entry = self.add()
@@ -249,7 +250,7 @@ class RegisterRuleTests(RegisterTestCase):
         entry = self.add()
         self.reject(entry)
         self.ok(self.trainee, "DELETE", f"{self.entries}/{entry['id']}", status=204)
-        self.assertFalse(RegisterEntry.objects.exists())
+        self.assertFalse(rows(RegisterEntry).exists())
 
     def test_a_rejection_needs_a_reason(self):
         entry = self.add()
@@ -271,7 +272,7 @@ class RegisterRuleTests(RegisterTestCase):
             "ENTRY_CHANGED",
             {"entries": seen},
         )
-        self.assertEqual(set(RegisterEntry.objects.values_list("status", flat=True)), {"PENDING"})
+        self.assertEqual(set(rows(RegisterEntry).values_list("status", flat=True)), {"PENDING"})
 
     def test_who_cannot_write_or_read(self):
         entry = self.add()
@@ -307,12 +308,12 @@ class StartDayTests(RegisterTestCase):
         self.start_at(datetime(2026, 3, 10, 8, tzinfo=UTC))
 
     def start_at(self, instant):
-        Internship.objects.filter(pk=self.active.pk).update(started_at=instant)
+        rows(Internship).filter(pk=self.active.pk).update(started_at=instant)
 
     def written(self):
         return (
-            list(RegisterEntry.objects.order_by("pk").values()),
-            list(Notification.objects.order_by("pk").values()),
+            list(rows(RegisterEntry).order_by("pk").values()),
+            list(rows(Notification).order_by("pk").values()),
         )
 
     def assert_too_early(self, user, method, path, day, start="09:00", end="11:00"):
@@ -342,7 +343,7 @@ class StartDayTests(RegisterTestCase):
             self.assert_too_early(
                 self.trainee, "POST", self.entries, date(2026, 3, 9), "09:00", "18:00"
             )
-        self.assertFalse(Notification.objects.exists())
+        self.assertFalse(rows(Notification).exists())
 
     def test_the_first_day_is_the_italian_one(self):
         for started, first in (
@@ -353,7 +354,7 @@ class StartDayTests(RegisterTestCase):
         ):
             now = datetime(2026, 7, 15, 12, tzinfo=UTC)
             self.start_at(started)
-            RegisterEntry.objects.all().delete()
+            rows(RegisterEntry).all().delete()
             self._bearers.clear()
             with self.subTest(started=started), frozen_at(now):
                 before = first - timedelta(days=1)
@@ -379,13 +380,13 @@ class StartDayTests(RegisterTestCase):
             self.ok(self.trainee, "PUT", f"{self.entries}/{old.id}", body)
 
     def test_an_internship_not_active_answers_first(self):
-        Internship.objects.filter(pk=self.active.pk).update(status="INTERRUPTED")
+        rows(Internship).filter(pk=self.active.pk).update(status="INTERRUPTED")
         body = entry_body(day=date(2026, 3, 9))
         with frozen_at(self.NOW):
             self.refused(self.trainee, "POST", self.entries, 409, "INTERNSHIP_NOT_ACTIVE", body)
 
     def test_the_real_approval_and_a_new_internship_after_an_interruption(self):
-        Internship.objects.all().delete()
+        rows(Internship).all().delete()
         for started in (self.NOW - timedelta(days=5), self.NOW):
             self._bearers.clear()
             with self.subTest(started=started), frozen_at(started):
@@ -446,7 +447,7 @@ class InactiveInternshipTests(RegisterTestCase):
 
     def set_status(self, status):
         self.active.status = status
-        self.active.save()
+        save(self.active)
 
     def test_nothing_is_written_unless_active(self):
         for status in ("PENDING_PROMOTER", "COMPLETED", "CANCELLED"):
@@ -454,9 +455,9 @@ class InactiveInternshipTests(RegisterTestCase):
             for user, method, path, body in self.writes():
                 with self.subTest(status=status, method=method, path=path):
                     self.refused(user, method, path, 409, "INTERNSHIP_NOT_ACTIVE", body)
-        self.entry.refresh_from_db()
+        reload(self.entry)
         self.assertEqual((self.entry.status, self.entry.version), ("PENDING", 1))
-        self.assertEqual(RegisterEntry.objects.count(), 1)
+        self.assertEqual(rows(RegisterEntry).count(), 1)
 
     def test_malformed_fields_come_first(self):
         self.set_status("COMPLETED")
@@ -529,11 +530,11 @@ class FeedbackTests(WorldTestCase):
             fields = {
                 "status": status,
             }
-            Internship.objects.filter(pk=internship.pk).update(**fields)
+            rows(Internship).filter(pk=internship.pk).update(**fields)
             with self.subTest(status=status):
                 self.refused(self.host_tutor, "POST", path, 409, "INTERNSHIP_NOT_ACTIVE", body)
         for status in ("ACTIVE", "COMPLETED"):
-            Internship.objects.filter(pk=internship.pk).update(status=status)
+            rows(Internship).filter(pk=internship.pk).update(status=status)
             self.ok(self.host_tutor, "POST", path, body, 201)
         texts = self.ok(self.promoter_tutor, "GET", path)
         self.assertEqual(len(texts), 2)

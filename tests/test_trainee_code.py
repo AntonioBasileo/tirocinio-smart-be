@@ -1,5 +1,6 @@
 """The trainee code: optional and unique, required only when the administrator says so (N3, N11)."""
 
+from tests.orm import rows
 from tests.world import WorldTestCase, set_rules
 from tirocinio_smart.models import TraineeProfile, User
 
@@ -21,7 +22,7 @@ class TraineeCodeTestCase(WorldTestCase):
         return self.ok(self.admin, "PUT", path, {"traineeCode": code}, status)
 
     def stored(self, user_id):
-        return TraineeProfile.objects.get(user_id=user_id).trainee_code
+        return rows(TraineeProfile).get(user_id=user_id).trainee_code
 
 
 class OptionalCodeTests(TraineeCodeTestCase):
@@ -39,7 +40,7 @@ class OptionalCodeTests(TraineeCodeTestCase):
         self.assertEqual(self.create(2, traineeCode="x" * 20)["user"]["traineeCode"], "x" * 20)
 
     def test_a_used_code_and_one_too_long(self):
-        before = User.objects.count()
+        before = rows(User).count()
         for code, status, name, field_code in (
             (" 0512100001 ", 409, "TRAINEE_CODE_TAKEN", "VALUE_ERROR"),
             ("x" * 21, 422, "VALIDATION_ERROR", "STRING_TOO_LONG"),
@@ -52,7 +53,7 @@ class OptionalCodeTests(TraineeCodeTestCase):
                         (answer["code"], answer["errors"]),
                         (name, [{"field": "traineeCode", "code": field_code}]),
                     )
-        self.assertEqual(User.objects.count(), before)
+        self.assertEqual(rows(User).count(), before)
         self.assertEqual(self.stored(self.other_trainee.id), "0512100002")
 
     def test_the_correction_can_clear_it_for_more_than_one(self):
@@ -61,7 +62,7 @@ class OptionalCodeTests(TraineeCodeTestCase):
                 with self.subTest(user=user.email, empty=empty):
                     self.put(code, user=user)
                     self.assertIsNone(self.put(empty, user=user)["traineeCode"])
-        self.assertEqual(TraineeProfile.objects.filter(trainee_code=None).count(), 2)
+        self.assertEqual(rows(TraineeProfile).filter(trainee_code=None).count(), 2)
         self.put("0512100001", user=self.other_trainee)  # Free again.
 
     def test_the_property_of_the_correction_is_mandatory(self):
@@ -81,7 +82,7 @@ class OptionalCodeTests(TraineeCodeTestCase):
 class RequiredCodeTests(TraineeCodeTestCase):
     def setUp(self):
         super().setUp()
-        TraineeProfile.objects.filter(user=self.trainee).update(trainee_code=None)
+        rows(TraineeProfile).filter(user=self.trainee).update(trainee_code=None)
         set_rules(trainee_code_required=True)
 
     def assert_required(self, answer):
@@ -91,14 +92,14 @@ class RequiredCodeTests(TraineeCodeTestCase):
         )
 
     def test_for_who_is_created_and_for_every_correction(self):
-        before = User.objects.count()
+        before = rows(User).count()
         for fields in ({}, {"traineeCode": None}, {"traineeCode": " "}):
             with self.subTest(fields=fields):
                 self.assert_required(self.create(1, 422, **fields))
         for empty in (None, ""):
             self.assert_required(self.put(empty, 422, self.other_trainee))
             self.assert_required(self.put(empty, 422, self.trainee))
-        self.assertEqual(User.objects.count(), before)
+        self.assertEqual(rows(User).count(), before)
         self.assertEqual(self.stored(self.other_trainee.id), "0512100002")
         self.create(2, traineeCode="N2")
         self.put("N3")

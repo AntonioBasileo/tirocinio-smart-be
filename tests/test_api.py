@@ -4,18 +4,16 @@ import ast
 import json
 import re
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, mock
 
-from django.conf import settings
-from django.core.exceptions import ObjectDoesNotExist
-from django.test import SimpleTestCase, override_settings
-from fastapi import APIRouter
 from fastapi.routing import iter_route_contexts
 
 from api.main import create_app
-from api.security import SecuredRoute, access_of, authenticated
+from api.security import access_of
+from config import settings
 from tests.browser import Browser, run_asgi
 from tests.support import FORM, OAuthTestCase, make_host_organization, make_user
+from tirocinio_smart.db import NotFound
 from tirocinio_smart.models import Role
 from tirocinio_smart.rules import RuleViolation
 
@@ -191,35 +189,13 @@ class InterceptorTests(OAuthTestCase):
         response = Browser().get("/api/me", {"authorization": f"bearer {self.token}"})
         self.assertEqual(response.status_code, 200)
 
-    def test_a_new_route_is_closed_until_it_says_who_may_call_it(self):
-        undeclared, declared = APIRouter(), APIRouter(route_class=SecuredRoute)
-
-        @undeclared.get("/new/{item}")
-        def new(item: str):
-            return {"item": item}
-
-        @declared.get("/declared/{item}")
-        @authenticated
-        def known(item: str):
-            return {"item": item}
-
-        app = create_app()
-        app.include_router(undeclared, prefix="/api")
-        app.include_router(declared, prefix="/api")
-        for path in ("/api/new/1", "/api/declared/1"):
-            self.assert_unauthenticated(Browser(app=app).get(path))
-        response = Browser(app=app).get("/api/new/1", self.authorization)
-        self.assert_problem(response, 403, "FORBIDDEN")
-        response = Browser(app=app).get("/api/declared/1", self.authorization)
-        self.assertEqual(response.status_code, 200)
-
     def test_public_routes_are_exactly_the_access_endpoints(self):
         app = create_app()
         public = {
             (method, route.path)
             for route in iter_route_contexts(app.routes)
             for method in route.methods
-            if access_of(route).public
+            if access_of(route.original_route).public
         }
         self.assertEqual(public, EXPECTED_PUBLIC)
         declared = declared_routes(app)
@@ -232,37 +208,41 @@ class InterceptorTests(OAuthTestCase):
                 if path != "/api/auth/logout":
                     self.assertEqual(blocked, (method, path) not in EXPECTED_PUBLIC)
 
-    def test_near_misses_of_public_routes_are_protected(self):
-        for method, path in (
-            ("GET", "/api/me/"),
-            ("POST", "/api/auth/login/"),
-            ("GET", "/api/auth/login"),
-            ("POST", "/api/oauth/token/"),
-            ("GET", "/api/oauth/authorize/"),
-            ("HEAD", "/api/oauth/authorize"),
-            ("OPTIONS", "/api/oauth/authorize"),
-            ("GET", "/api/nothing"),
-            ("GET", "/"),
-            ("GET", "/api/health/live"),
-            ("GET", "/api/health/ready"),
-            ("GET", "/health"),
-            ("GET", "/health/live/"),
-            ("GET", "/health/ready/"),
-            ("HEAD", "/health/live"),
-            ("OPTIONS", "/health/ready"),
-            ("POST", "/health/ready"),
+    def test_near_misses_of_public_routes_open_nothing(self):
+        """No endpoint runs: 404, 405 or the redirect, also without a token (decision of the
+        user)."""
+        for method, path, status in (
+            ("GET", "/api/me/", 307),
+            ("POST", "/api/auth/login/", 307),
+            ("GET", "/api/auth/login", 405),
+            ("POST", "/api/oauth/token/", 307),
+            ("GET", "/api/oauth/authorize/", 307),
+            ("HEAD", "/api/oauth/authorize", 405),
+            ("OPTIONS", "/api/oauth/authorize", 405),
+            ("GET", "/api/nothing", 404),
+            ("GET", "/", 404),
+            ("GET", "/api/health/live", 404),
+            ("GET", "/api/health/ready", 404),
+            ("GET", "/health", 404),
+            ("GET", "/health/live/", 307),
+            ("GET", "/health/ready/", 307),
+            ("HEAD", "/health/live", 405),
+            ("OPTIONS", "/health/ready", 405),
+            ("POST", "/health/ready", 405),
         ):
             with self.subTest(method=method, path=path):
-                self.assertEqual(Browser().request(method, path).status_code, 401)
+                response = Browser().request(method, path)
+                self.assertEqual(response.status_code, status, response.content)
 
     def test_with_a_token_unknown_paths_and_methods_are_reported(self):
         for method, path, status, code in (
             ("GET", "/api/nothing", 404, "NOT_FOUND"),
             ("POST", "/api/me", 405, "METHOD_NOT_ALLOWED"),
         ):
-            with self.subTest(path=path, method=method):
-                response = Browser().request(method, path, headers=self.authorization)
-                self.assert_problem(response, status, code)
+            for headers in (self.authorization, {}):  # The same without one.
+                with self.subTest(path=path, method=method, signed=bool(headers)):
+                    response = Browser().request(method, path, headers=headers)
+                    self.assert_problem(response, status, code)
 
     def test_a_foreign_origin_cannot_change_anything_even_with_a_token(self):
         for method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -272,7 +252,7 @@ class InterceptorTests(OAuthTestCase):
                 self.assert_problem(response, 403, "CSRF_FAILED")
 
     def test_configured_extra_origins_are_accepted(self):
-        with self.settings(CSRF_TRUSTED_ORIGINS=["https://app.example.org"]):
+        with mock.patch.object(settings, "CSRF_TRUSTED_ORIGINS", ["https://app.example.org"]):
             response = Browser().post(
                 "/api/oauth/revoke_token",
                 b"token=x&client_id=tirocinio-smart-fe",
@@ -287,7 +267,10 @@ class InterceptorTests(OAuthTestCase):
         self.assertEqual(sent, [{"type": "websocket.close", "code": 1008}])
 
     def test_unexpected_errors_are_problem_documents_without_details(self):
-        for target in ("api.auth.accounts_services.user_for_access_token", "api.presenters.user"):
+        for target in (
+            "tirocinio_smart.services.common.accounts.user_for_access_token",
+            "api.presenters.user",
+        ):
             with (
                 self.subTest(target=target),
                 mock.patch(target, side_effect=RuntimeError("s3cr3t detail")),
@@ -302,7 +285,7 @@ class InterceptorTests(OAuthTestCase):
     def test_domain_errors_are_translated(self):
         for error, status, code in (
             (RuleViolation("SKILL_TOO_LONG"), 422, "SKILL_TOO_LONG"),
-            (ObjectDoesNotExist(), 404, "NOT_FOUND"),
+            (NotFound(), 404, "NOT_FOUND"),
         ):
             with self.subTest(code=code), mock.patch("api.presenters.user", side_effect=error):
                 self.assert_problem(self.get_me(self.token), status, code)
@@ -326,16 +309,16 @@ class InterceptorTests(OAuthTestCase):
 
 
 class RemovedEndpointTests(OAuthTestCase):
-    def test_not_found_with_a_valid_token_and_closed_without(self):
+    def test_not_found_with_and_without_a_token(self):
         admin = make_user("admin@ente.test", Role.ADMIN)
         token = self.tokens_for(admin, Browser())["access_token"]
-        headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+        signed = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+        anonymous = {"content-type": "application/json"}
         for method, path in REMOVED:
-            with self.subTest(method=method, path=path):
-                response = Browser().request(method, path, b"{}", headers)
-                self.assert_problem(response, 404, "NOT_FOUND")
-                anonymous = Browser().request(method, path, b"{}")
-                self.assert_problem(anonymous, 401, "UNAUTHENTICATED")
+            for headers in (signed, anonymous):
+                with self.subTest(method=method, path=path, signed=headers is signed):
+                    response = Browser().request(method, path, b"{}", headers)
+                    self.assert_problem(response, 404, "NOT_FOUND")
 
 
 class LimitTests(OAuthTestCase):
@@ -376,41 +359,40 @@ class LimitTests(OAuthTestCase):
                 self.assert_problem(response, 400, "BAD_REQUEST")
 
 
-class FastApiOnlyTests(SimpleTestCase):
-    def test_no_django_views_urls_or_bridge(self):
-        forbidden = re.compile(
-            r"django\.(views|urls|shortcuts|template|middleware|forms|contrib\.auth\.views"
-            r"|core\.handlers|core\.asgi|core\.wsgi)|oauth2_provider\.(views|urls)"
-        )
+class FastApiOnlyTests(TestCase):
+    def test_nothing_of_django_is_left(self):
+        forbidden = re.compile(r"(django|oauth2_provider)(\.|$)")
+        sources = [ROOT / "manage.py"]
+        for folder in ("api", "config", "tirocinio_smart", "tests"):
+            sources += (ROOT / folder).rglob("*.py")
+        for path in sources:
+            imports = []
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.ImportFrom):
+                    imports.append(node.module or "")
+                elif isinstance(node, ast.Import):
+                    imports += [a.name for a in node.names]
+            with self.subTest(path=str(path.relative_to(ROOT))):
+                self.assertEqual([i for i in imports if forbidden.match(i)], [])
+        requirements = (ROOT / "requirements.txt").read_text().lower()
+        self.assertNotRegex(requirements, r"(?m)^(django|asgiref|sqlparse)")
+
+    def test_the_back_end_serves_no_page(self):
         for folder in ("api", "config", "tirocinio_smart"):
-            for path in (ROOT / folder).rglob("*.py"):
-                if "migrations" in path.parts:
-                    continue
-                imports = []
-                for node in ast.walk(ast.parse(path.read_text())):
-                    if isinstance(node, ast.ImportFrom):
-                        imports += [f"{node.module}.{a.name}" for a in node.names]
-                    elif isinstance(node, ast.Import):
-                        imports += [a.name for a in node.names]
-                with self.subTest(path=str(path.relative_to(ROOT))):
-                    self.assertEqual([i for i in imports if forbidden.search(i)], [])
-                    self.assertNotIn(path.name, ("urls.py", "views.py"))
             self.assertEqual(list((ROOT / folder).rglob("*.html")), [])
 
-    def test_django_has_no_urlconf_middleware_or_templates(self):
-        self.assertFalse(getattr(settings, "ROOT_URLCONF", None))
-        self.assertEqual(settings.TEMPLATES, [])
-        self.assertNotIn("django.contrib.sessions", settings.INSTALLED_APPS)
 
-
-class OpenApiTests(SimpleTestCase):
+class OpenApiTests(TestCase):
     def test_schema_is_not_served_without_debug(self):
         response = Browser().get("/api/openapi.json")
-        self.assertEqual(response.status_code, 401)
+        self.assert_status_and_no_schema(response)
+
+    def assert_status_and_no_schema(self, response):
+        self.assertEqual(response.status_code, 404)
         self.assertNotIn(b"openapi", response.content)
 
     def test_schema_is_public_with_debug(self):
-        with override_settings(DEBUG=True):
+        with mock.patch.object(settings, "DEBUG", True):
             app = create_app()
         response = Browser(app=app).get("/api/openapi.json")
         self.assertEqual(response.status_code, 200)
@@ -418,17 +400,19 @@ class OpenApiTests(SimpleTestCase):
         self.assertIn("/api/me", paths)
         for method, path in EXPECTED_PROTECTED:
             self.assertIn("security", paths[path][method.lower()], path)
+        for method, path in EXPECTED_PUBLIC:
+            self.assertNotIn("security", paths[path][method.lower()], path)
         for path in ("/docs", "/redoc", "/api/docs"):
-            self.assertEqual(Browser(app=app).get(path).status_code, 401)
+            self.assertEqual(Browser(app=app).get(path).status_code, 404)
         self.assertNotIn("RuleViolation", json.dumps(paths))
 
 
-class ReadmeTests(SimpleTestCase):
+class ReadmeTests(TestCase):
     def test_the_endpoints_named_in_the_readme_exist(self):
         text = (ROOT / "README.md").read_text()
         named = set(re.findall(r"`(GET|POST|PUT|PATCH|DELETE) (/api/[^`?\s]+)", text))
         named.discard(("GET", "/api/openapi.json"))  # Only with DEBUG, and not in itself.
         self.assertIn(("POST", "/api/oauth/token"), named)  # The search does find them.
-        with override_settings(DEBUG=False):
+        with mock.patch.object(settings, "DEBUG", False):
             declared = declared_routes(create_app())
         self.assertEqual(named - declared, set())

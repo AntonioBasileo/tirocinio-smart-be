@@ -4,6 +4,7 @@ import json
 import secrets
 
 from tests.browser import Browser
+from tests.orm import rows
 from tests.support import PASSWORD, later, make_user
 from tests.world import WorldTestCase
 from tirocinio_smart.models import Role, User
@@ -86,7 +87,7 @@ class ReactivationTests(WorldTestCase):
 
     def test_a_never_used_account_can_come_back(self):
         user = make_user("new@ente.test", Role.PROMOTER_TUTOR)
-        User.objects.filter(pk=user.pk).update(password="!unusable")  # noqa: S106
+        rows(User).filter(pk=user.pk).update(password="!unusable")  # noqa: S106
         self.deactivate(user)
         temporary = self.post(user, "reactivate")["temporaryPassword"]
         self.assertEqual(self.first_password(user, temporary).status_code, 200)

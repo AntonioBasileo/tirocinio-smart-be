@@ -2,7 +2,8 @@
 
 from datetime import UTC, date, datetime
 
-from tests.support import frozen_at
+from tests.orm import rows
+from tests.support import frozen_at, save
 from tests.world import WorldTestCase, entry_body, make_entry, set_rules
 from tirocinio_smart.models import Internship, RegisterEntry
 
@@ -38,7 +39,7 @@ class RulesTestCase(WorldTestCase):
         return {"id": str(made.id), "version": 1}
 
     def rows(self):
-        return list(RegisterEntry.objects.order_by("pk").values())
+        return list(rows(RegisterEntry).order_by("pk").values())
 
     def assert_rule(self, answer, code, field=None, limit=None):
         self.assertEqual(answer["code"], code, answer)
@@ -69,7 +70,7 @@ class WeekendTests(RulesTestCase):
     def test_an_entry_already_there_is_corrected_while_the_date_stays(self):
         for user in (self.trainee, self.promoter_tutor):
             with self.subTest(user=user.role):
-                version = RegisterEntry.objects.get(pk=self.weekend["id"]).version
+                version = rows(RegisterEntry).get(pk=self.weekend["id"]).version
                 fixed = self.change(self.weekend, SATURDAY, "10:00", "13:00", user=user)
                 self.assertEqual((fixed["minutes"], fixed["version"]), (180, version + 1))
         fixed = self.change(self.rejected, SUNDAY, "09:00", "10:00")
@@ -143,7 +144,7 @@ class DeadlineTests(RulesTestCase):
         self.ok(self.trainee, "DELETE", f"{self.entries}/{other['id']}", status=204)
 
     def test_never_before_the_start_whatever_the_term(self):
-        Internship.objects.filter(pk=self.active.pk).update(
+        rows(Internship).filter(pk=self.active.pk).update(
             started_at=datetime(2026, 3, 9, 8, tzinfo=UTC)
         )
         set_rules(register_entry_deadline_days=365)
@@ -196,7 +197,7 @@ class OrderTests(RulesTestCase):
     """Two rules broken at once: the one that comes first in the contract answers."""
 
     def test_the_order_of_the_checks(self):
-        Internship.objects.filter(pk=self.active.pk).update(
+        rows(Internship).filter(pk=self.active.pk).update(
             started_at=datetime(2026, 3, 9, 8, tzinfo=UTC)
         )
         self.stored(TUESDAY, 9, 13)
@@ -225,5 +226,5 @@ class OrderTests(RulesTestCase):
     def test_the_state_of_the_internship_comes_before_every_rule(self):
         set_rules(register_weekends_allowed=False, register_entry_deadline_days=0)
         self.active.status = "INTERRUPTED"
-        self.active.save()
+        save(self.active)
         self.assertEqual(self.add(SUNDAY, status=409)["code"], "INTERNSHIP_NOT_ACTIVE")

@@ -3,10 +3,11 @@
 import json
 from datetime import UTC, date, datetime, time, timedelta
 
-from django.db import connection, transaction
+from sqlalchemy import inspect, select, text
 
 from tests.browser import Browser
-from tests.support import OAuthTestCase, make_host_organization, make_user
+from tests.support import OAuthTestCase, db, make_host_organization, make_user, save
+from tirocinio_smart.db import atomic, engine
 from tirocinio_smart.models import (
     AppSettings,
     Internship,
@@ -29,7 +30,7 @@ def json_body(body):
 
 def make_trainee(email, code, promoter_tutor=None, **fields):
     user = make_user(email, Role.TRAINEE, **fields)
-    TraineeProfile.objects.create(user=user, trainee_code=code, promoter_tutor=promoter_tutor)
+    save(TraineeProfile(user=user, trainee_code=code, promoter_tutor=promoter_tutor))
     return user
 
 
@@ -42,31 +43,37 @@ def make_offer(host_organization, **fields):
     fields.setdefault("description", "Descrizione")
     fields.setdefault("required_hours", 4)
     if "host_tutor" not in fields:
-        tutors = User.objects.filter(host_organization=host_organization).order_by("email")
-        fields["host_tutor"] = getattr(host_organization, "host_tutor", None) or tutors[0]
-    return Offer.objects.create(host_organization=host_organization, **fields)
+        tutors = select(User).where(User.host_organization_id == host_organization.id)
+        fields["host_tutor"] = getattr(host_organization, "host_tutor", None) or db().scalar(
+            tutors.order_by(User.email)
+        )
+    return save(Offer(host_organization=host_organization, **fields))
 
 
 def make_internship(trainee, promoter_tutor, offer, status="ACTIVE", **fields):
     fields.setdefault("required_hours", offer.required_hours)
     if status in ("ACTIVE", "COMPLETED", "INTERRUPTED"):
         fields.setdefault("started_at", STARTED)
-    return Internship.objects.create(
-        trainee=trainee, promoter_tutor=promoter_tutor, offer=offer, status=status, **fields
+    return save(
+        Internship(
+            trainee=trainee, promoter_tutor=promoter_tutor, offer=offer, status=status, **fields
+        )
     )
 
 
 def make_entry(internship, start=9, end=11, day=A_DAY, status="PENDING", **fields):
     fields.setdefault("created_by", internship.trainee)
     fields.setdefault("activity", "Lavoro")
-    return RegisterEntry.objects.create(
-        internship=internship,
-        date=day,
-        start_time=time(start),
-        end_time=time(end),
-        minutes=(end - start) * 60,
-        status=status,
-        **fields,
+    return save(
+        RegisterEntry(
+            internship=internship,
+            date=day,
+            start_time=time(start),
+            end_time=time(end),
+            minutes=(end - start) * 60,
+            status=status,
+            **fields,
+        )
     )
 
 
@@ -76,7 +83,10 @@ def entry_body(start="09:00", end="11:00", day=A_DAY, activity="Lavoro"):
 
 def set_rules(**values):
     """As saved by an administrator, by the names of the columns."""
-    AppSettings.objects.update_or_create(pk=1, defaults=values)
+    row = db().get(AppSettings, 1) or AppSettings(id=1)
+    for name, value in values.items():
+        setattr(row, name, value)
+    save(row)
 
 
 def app_settings_body(version=1, **changes):
@@ -112,17 +122,18 @@ def yesterday():
 
 def give_temporary_password(user):
     """As an administrator would, and returns it."""
-    with transaction.atomic():
-        return temporary_passwords.issue(user).password
+    session = db()
+    with atomic(session):
+        return temporary_passwords.issue(session, user).password
 
 
 def database_rows():
     """Every row of every table, as text."""
     found = []
-    with connection.cursor() as cursor:
-        for table in connection.introspection.table_names(cursor):
-            cursor.execute(f'SELECT * FROM "{table}"')  # noqa: S608  (names of the schema)
-            found += [(table, str(row)) for row in cursor.fetchall()]
+    with engine().connect() as connection:
+        for table in inspect(connection).get_table_names():
+            rows = connection.execute(text(f'SELECT * FROM "{table}"'))  # noqa: S608
+            found += [(table, str(tuple(row))) for row in rows]
     return found
 
 

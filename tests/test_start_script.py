@@ -16,17 +16,14 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-
-from django.test import SimpleTestCase
+from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parent.parent
 # The `sh` of this machine, and dash, which is the `sh` of the image.
 SHELLS = [shell for shell in ("/bin/sh", "/bin/dash") if Path(shell).exists()]
 VENV = str(Path(sys.executable).parent)
-SECRET = "invented-secret-key-3c1f9a7e52b84d06a1e9f0c7b2d45a68"  # noqa: S105  (invented)
 PASSWORD = "invented-database-password-9e2b"  # noqa: S105  (invented)
 SETTINGS = {
-    "DJANGO_SECRET_KEY": SECRET,
     "DB_NAME": "invented-database-name",
     "DB_USER": "invented-database-user",
     "DB_PASSWORD": PASSWORD,
@@ -126,7 +123,7 @@ class Script:
         self.process.stderr.close()
 
 
-class ScriptTestCase(SimpleTestCase):
+class ScriptTestCase(TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -312,10 +309,10 @@ class FailureTests(ScriptTestCase):
         self.assert_log(script, "ERROR", message)
 
     def test_a_missing_setting(self):
-        env = {name: value for name, value in SETTINGS.items() if name != "DJANGO_SECRET_KEY"}
+        env = {name: value for name, value in SETTINGS.items() if name != "DB_PASSWORD"}
         script = self.start(env=env, args=("--host", "127.0.0.1", "--port", str(free_port())))
         self.assert_failed(script, 1)
-        self.assertIn("DJANGO_SECRET_KEY is not set", script.output())
+        self.assertIn("DB_PASSWORD is not set", script.output())
 
     def test_the_port_already_taken(self):
         with socket.socket() as taken:

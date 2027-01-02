@@ -4,7 +4,6 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from django.core.validators import URLValidator
 from pydantic import Field, StrictBool
 
 from api.schemas.common import (
@@ -23,8 +22,9 @@ from api.schemas.common import (
 )
 from tirocinio_smart.models import HostOrganization
 from tirocinio_smart.models import User as UserModel
+from tirocinio_smart.validators.admin import is_web_address
 
-Website = Annotated[_optional_text(200), _checked(URLValidator(schemes=["http", "https"]))]
+Website = Annotated[_optional_text(200), _checked(is_web_address)]
 
 
 class NewPerson(Input):

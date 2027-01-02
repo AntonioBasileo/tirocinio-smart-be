@@ -10,15 +10,16 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from unittest import TestCase
 from uuid import uuid4
-
-from django.test import SimpleTestCase
 
 from api.main import create_app
 from api.routes import ROUTERS
 
 ROOT = Path(__file__).resolve().parent.parent
 LINE = '%s - "%s %s HTTP/%s" %d'
+# The command line of uvicorn, after the settings of the tests have replaced the database.
+SERVE = "import config.test_settings, uvicorn; uvicorn.main()"
 TRAINEE = uuid4()
 TRACES = ("zelinda", "quarantotto", "0777123456", "studenti.ente.test", "%40")
 
@@ -36,7 +37,12 @@ class Lines(logging.Handler):
         self.lines.append(record.getMessage())
 
 
-class FilterTests(SimpleTestCase):
+class FilterTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        create_app()  # Which installs the filter: not left to the tests that ran before.
+
     def written(self, message, *args):
         logger = logging.getLogger("uvicorn.access")
         handler, level = Lines(), logger.level
@@ -135,22 +141,18 @@ class FilterTests(SimpleTestCase):
         self.assertEqual(len(self.written(LINE, "c", "GET", "/api/me", "1.1", 200)), 1)
 
 
-class ServerTests(SimpleTestCase):
-    """uvicorn started as in the README, with the settings of the tests and no database: every
-    request here is refused before one is needed."""
+class ServerTests(TestCase):
+    """uvicorn started as in the README, with the settings of the tests: a database of its own,
+    disposable and empty."""
 
     def serve(self, requests, headers=None):
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         server = subprocess.Popen(  # noqa: S603  (fixed interpreter and arguments)
-            [sys.executable, "-m", "uvicorn", "config.asgi:app", "--port", str(port)],
+            [sys.executable, "-c", SERVE, "config.asgi:app", "--port", str(port)],
             cwd=ROOT,
-            env={
-                "PATH": os.environ.get("PATH", ""),
-                "PYTHON_DOTENV_DISABLED": "1",
-                "DJANGO_SETTINGS_MODULE": "config.test_settings",
-            },
+            env={"PATH": os.environ.get("PATH", ""), "PYTHON_DOTENV_DISABLED": "1"},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -201,7 +203,7 @@ class ServerTests(SimpleTestCase):
             ("GET", "/quarantotto/0777123456%2Fzelinda%3Fq=zelinda"),
         )
         statuses, out, err = self.serve(requests)
-        self.assertEqual(statuses, [401] * 5)
+        self.assertEqual(statuses, [401] * 4 + [404])
         lines = [line for line in out.splitlines() if " HTTP/1.1" in line]
         self.assertEqual(
             [re.search(r'"(.+) HTTP/1.1" (\d+)', line).groups() for line in lines],
@@ -210,7 +212,7 @@ class ServerTests(SimpleTestCase):
                 ("PUT /api/users/{id}/trainee-code", "401"),
                 ("POST /api/users/{id}/temporary-password", "401"),
                 ("GET /api/users", "401"),
-                ("GET /{id}/{id}", "401"),
+                ("GET /{id}/{id}", "404"),  # No route: 404 also without a token.
             ],
             out + err,
         )

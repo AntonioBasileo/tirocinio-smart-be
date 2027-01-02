@@ -1,9 +1,10 @@
 """Several host tutors for one organization: what each one sees, and the passage of the offers to a
 colleague (contract N4, N5). The notifications are in test_notifications."""
 
-from unittest import mock
+from sqlalchemy import update
 
 from tests.browser import Browser
+from tests.orm import before_lock, reload, rows
 from tests.support import PASSWORD, make_user
 from tests.world import (
     WorldTestCase,
@@ -68,8 +69,8 @@ class ColleaguesTests(ColleagueTestCase):
                 self.refused(self.colleague, method, path, 404, "NOT_FOUND", body)
         self.assertEqual(self.ids(self.colleague, "/api/offers"), set())
         self.assertEqual(self.ids(self.colleague, "/api/internships"), set())
-        self.entry.refresh_from_db()
-        self.assertEqual((self.entry.status, Feedback.objects.count()), ("PENDING", 0))
+        reload(self.entry)
+        self.assertEqual((self.entry.status, rows(Feedback).count()), ("PENDING", 0))
 
     def test_a_host_tutor_never_finds_nor_reads_a_trainee_code(self):
         self.assertEqual(self.ids(self.host_tutor, "/api/internships?q=0512100001"), set())
@@ -95,7 +96,7 @@ class HandOverTests(ColleagueTestCase):
         self.closed = make_offer(self.host_organization, title="Chiusa", status="CLOSED")
         self.done = self.internship("COMPLETED", offer=self.closed)
         make_entry(self.done, status="APPROVED")
-        Feedback.objects.create(internship=self.done, author=self.host_tutor, text="ok")
+        rows(Feedback).create(internship=self.done, author=self.host_tutor, text="ok")
         self.waiting = self.internship(
             "PENDING_HOST", self.other_trainee, self.other_promoter_tutor
         )
@@ -116,7 +117,7 @@ class HandOverTests(ColleagueTestCase):
         self.assert_problem(Browser().get("/api/me", former), 401, "UNAUTHENTICATED")
         self.assertEqual(Browser().sign_in(self.host_tutor.email, PASSWORD).status_code, 401)
         self.assert_everything_passed()
-        self.assertFalse(Offer.objects.filter(host_tutor=self.host_tutor).exists())
+        self.assertFalse(rows(Offer).filter(host_tutor=self.host_tutor).exists())
         # The history keeps the name of who wrote it.
         (feedback,) = self.ok(self.colleague, "GET", self.paths[2])
         self.assertEqual(feedback["author"]["lastName"], "Acme")
@@ -153,9 +154,9 @@ class HandOverTests(ColleagueTestCase):
                     (answer["code"], answer["errors"][0]["field"]),
                     ("VALIDATION_ERROR", "replacementHostTutorId"),
                 )
-        self.host_tutor.refresh_from_db()
+        reload(self.host_tutor)
         self.assertEqual(self.host_tutor.status, "ACTIVE")
-        self.assertEqual(Offer.objects.filter(host_tutor=self.host_tutor).count(), 2)
+        self.assertEqual(rows(Offer).filter(host_tutor=self.host_tutor).count(), 2)
 
     def test_the_replacement_of_a_promoter_tutor_does_not_serve_here(self):
         body = {"replacementPromoterTutorId": str(self.colleague.id)}
@@ -168,7 +169,7 @@ class NeverEnteredTests(ColleagueTestCase):
         body = {"replacementHostTutorId": str(replacement.id)} if replacement else {}
         response = self.call(self.admin, "POST", f"/api/users/{tutor.id}/deactivate", body)
         self.assertEqual((response.status_code, response.content), (204, b""))
-        self.assertFalse(User.objects.filter(pk=tutor.pk).exists())
+        self.assertFalse(rows(User).filter(pk=tutor.pk).exists())
         path = f"/api/host-organizations/{self.host_organization.id}/tutors"
         body = {"email": tutor.email, "firstName": "a", "lastName": "b"}
         self.ok(self.admin, "POST", path, body, 201)
@@ -182,7 +183,7 @@ class NeverEnteredTests(ColleagueTestCase):
         answer = self.deactivate(self.host_tutor, status=409)
         self.assertEqual(answer["code"], "REPLACEMENT_HOST_TUTOR_REQUIRED")
         self.assert_deleted_and_email_free(self.host_tutor, self.colleague)
-        self.offer.refresh_from_db()
+        reload(self.offer)
         self.assertEqual(self.offer.host_tutor_id, self.colleague.pk)
 
     def test_who_has_already_signed_in_once_is_kept(self):
@@ -219,8 +220,9 @@ class LastTutorAndReactivationTests(ColleagueTestCase):
 
     def test_the_last_tutor_without_offers_leaves_the_organization_without(self):
         self.deactivate(self.other_host_tutor)
-        organization = HostOrganization.objects.get(pk=self.other_host_organization.pk)
-        self.assertFalse(organization.tutors.filter(status="ACTIVE").exists())
+        organization = rows(HostOrganization).get(pk=self.other_host_organization.pk)
+        tutors = rows(User).filter(host_organization_id=organization.pk, status="ACTIVE")
+        self.assertFalse(tutors.exists())
         body = offer_body(hostTutorId=str(self.other_host_tutor.id))
         self.refused(self.admin, "POST", "/api/offers", 422, "HOST_TUTOR_REQUIRED", body)
 
@@ -233,7 +235,7 @@ class LastTutorAndReactivationTests(ColleagueTestCase):
         self.deactivate(self.host_tutor, self.colleague.id)
         answer = self.ok(self.admin, "POST", f"/api/users/{self.host_tutor.id}/reactivate")
         self.assertTrue(answer["user"]["mustChangePassword"])
-        self.assertFalse(Offer.objects.filter(host_tutor=self.host_tutor).exists())
+        self.assertFalse(rows(Offer).filter(host_tutor=self.host_tutor).exists())
 
 
 class TakenAwayMeanwhileTests(ColleagueTestCase):
@@ -241,28 +243,25 @@ class TakenAwayMeanwhileTests(ColleagueTestCase):
     locked."""
 
     def deactivated_before_the_lock(self):
-        real = HostOrganization.objects.select_for_update
+        def meanwhile(session):
+            colleague = update(User).where(User.id == self.colleague.pk)
+            unseen = {"synchronize_session": False}
+            session.execute(colleague.values(status="DISABLED"), execution_options=unseen)
 
-        def meanwhile(*args, **kwargs):
-            User.objects.filter(pk=self.colleague.pk).update(status="DISABLED")
-            return real(*args, **kwargs)
-
-        return mock.patch.object(
-            HostOrganization.objects, "select_for_update", side_effect=meanwhile
-        )
+        return before_lock(HostOrganization, meanwhile)
 
     def test_a_new_offer_of_the_administrator(self):
         body = offer_body(hostTutorId=str(self.colleague.id))
         self.bearer(self.admin)
         with self.deactivated_before_the_lock():
             self.refused(self.admin, "POST", "/api/offers", 422, "HOST_TUTOR_REQUIRED", body)
-        self.assertEqual(Offer.objects.count(), 1)
+        self.assertEqual(rows(Offer).count(), 1)
 
     def test_the_own_offer_of_the_deactivated_tutor(self):
         self.bearer(self.colleague)
         with self.deactivated_before_the_lock():
             self.refused(self.colleague, "POST", "/api/offers", 403, "FORBIDDEN", offer_body())
-        self.assertEqual(Offer.objects.count(), 1)
+        self.assertEqual(rows(Offer).count(), 1)
 
 
 class WritingTests(ColleagueTestCase):
@@ -283,7 +282,7 @@ class NewTutorTests(ColleagueTestCase):
     def test_a_bad_request_creates_nothing(self):
         path = f"/api/host-organizations/{self.host_organization.id}/tutors"
         good = {"email": "n@acme.test", "firstName": "a", "lastName": "b"}
-        before = User.objects.count()
+        before = rows(User).count()
         for change, status, code, field in (
             ({"email": "not an email"}, 422, "VALIDATION_ERROR", "email"),
             ({"firstName": " "}, 422, "VALIDATION_ERROR", "firstName"),
@@ -301,4 +300,4 @@ class NewTutorTests(ColleagueTestCase):
                     self.admin, "POST", path, status, code, good | change, field=field
                 )
                 self.assertNotIn(b"temporaryPassword", response.content)
-        self.assertEqual(User.objects.count(), before)
+        self.assertEqual(rows(User).count(), before)

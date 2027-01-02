@@ -6,9 +6,10 @@ import secrets
 from unittest import mock
 from uuid import uuid4
 
-from django.db import IntegrityError
+from sqlalchemy.exc import IntegrityError
 
 from tests.browser import Browser
+from tests.orm import failing_delete, failing_insert, reload, rows
 from tests.support import PASSWORD, make_user
 from tests.world import (
     ApiTestCase,
@@ -62,9 +63,9 @@ class CreationTestCase(ApiTestCase):
 
     def counts(self):
         return (
-            User.objects.count(),
-            TraineeProfile.objects.count(),
-            HostOrganization.objects.count(),
+            rows(User).count(),
+            rows(TraineeProfile).count(),
+            rows(HostOrganization).count(),
         )
 
     def create(self, body, status=201, path="/api/users"):
@@ -114,7 +115,7 @@ class NewUserTests(CreationTestCase):
                     )
                 )
                 self.assertEqual(made["user"]["traineeCode"], f"05{index}")
-                profile = TraineeProfile.objects.get(user_id=made["user"]["id"])
+                profile = rows(TraineeProfile).get(user_id=made["user"]["id"])
                 self.assertEqual(
                     (profile.hard_skills, str(profile.promoter_tutor_id)),
                     (["Java"], str(promoter_tutor_id)),
@@ -177,7 +178,7 @@ class NewUserTests(CreationTestCase):
             self.assert_nothing_created(
                 trainee("other@studenti.ente.test"), 409, "TRAINEE_CODE_TAKEN", "traineeCode"
             )
-        with mock.patch.object(User.objects, "create_user", side_effect=IntegrityError):
+        with failing_insert(User, IntegrityError):
             self.assert_nothing_created(
                 person("race@ente.test"), 409, "EMAIL_ALREADY_USED", "email"
             )
@@ -267,7 +268,7 @@ class DeactivationTests(WorldTestCase):
         ):
             with self.subTest(code=code):
                 self.assertEqual(self.deactivate(user, status=409)["code"], code)
-        self.assertEqual(User.objects.filter(status="DISABLED").count(), 0)
+        self.assertEqual(rows(User).filter(status="DISABLED").count(), 0)
 
     def test_a_replacement_is_needed_and_must_be_another_active_promoter_tutor(self):
         self.assertEqual(
@@ -279,7 +280,7 @@ class DeactivationTests(WorldTestCase):
             with self.subTest(replacement=bad.email):
                 body = self.deactivate(self.promoter_tutor, bad, 422)
                 self.assertEqual(body["errors"][0]["field"], "replacementPromoterTutorId")
-        self.promoter_tutor.refresh_from_db()
+        reload(self.promoter_tutor)
         self.assertEqual(self.promoter_tutor.status, "ACTIVE")
 
     def test_trainees_and_open_internships_pass_to_the_replacement(self):
@@ -289,8 +290,8 @@ class DeactivationTests(WorldTestCase):
         running = self.internship("ACTIVE", third)
         done = self.internship("COMPLETED", fourth)
         entry = make_entry(running)
-        Feedback.objects.create(internship=running, author=self.host_tutor, text="ok")
-        Proposal.objects.create(
+        rows(Feedback).create(internship=running, author=self.host_tutor, text="ok")
+        rows(Proposal).create(
             trainee=self.trainee, promoter_tutor=self.promoter_tutor, offer=self.offer
         )
         former = self.bearer(self.promoter_tutor)
@@ -300,14 +301,14 @@ class DeactivationTests(WorldTestCase):
 
         self.assertEqual(Browser().get("/api/me", former).status_code, 401)
         self.assertEqual(Browser().sign_in(self.promoter_tutor.email, PASSWORD).status_code, 401)
-        followed = TraineeProfile.objects.filter(promoter_tutor=self.other_promoter_tutor).count()
+        followed = rows(TraineeProfile).filter(promoter_tutor=self.other_promoter_tutor).count()
         self.assertEqual(followed, 4)
         for internship, promoter_tutor in (
             (waiting, self.other_promoter_tutor),
             (running, self.other_promoter_tutor),
             (done, self.promoter_tutor),  # History stays.
         ):
-            internship.refresh_from_db()
+            reload(internship)
             self.assertEqual(internship.promoter_tutor_id, promoter_tutor.pk, internship.status)
         for internship in (waiting, running, done):
             self.ok(self.other_promoter_tutor, "GET", f"/api/internships/{internship.id}")
@@ -350,15 +351,13 @@ class DeactivationTests(WorldTestCase):
             self.assertLogs("api.main", "ERROR"),
         ):
             self.deactivate(self.promoter_tutor, self.other_promoter_tutor, 500)
-        waiting.refresh_from_db()
-        self.promoter_tutor.refresh_from_db()
+        reload(waiting)
+        reload(self.promoter_tutor)
         self.assertEqual(
             (waiting.promoter_tutor_id, self.promoter_tutor.status),
             (self.promoter_tutor.pk, "ACTIVE"),
         )
-        self.assertEqual(
-            TraineeProfile.objects.filter(promoter_tutor=self.promoter_tutor).count(), 1
-        )
+        self.assertEqual(rows(TraineeProfile).filter(promoter_tutor=self.promoter_tutor).count(), 1)
 
     def test_without_trainees_no_replacement_and_administrators(self):
         lonely = make_user("lonely@ente.test", Role.PROMOTER_TUTOR)
@@ -377,10 +376,10 @@ class ErasureTests(WorldTestCase):
         super().setUp()
         self.past = self.internship("COMPLETED")
         make_entry(self.past)
-        Feedback.objects.create(internship=self.past, author=self.host_tutor, text="ok")
-        Notification.objects.create(user=self.trainee, type="HOURS_REACHED", internship=self.past)
+        rows(Feedback).create(internship=self.past, author=self.host_tutor, text="ok")
+        rows(Notification).create(user=self.trainee, type="HOURS_REACHED", internship=self.past)
         self.internship("PENDING_HOST")
-        Proposal.objects.create(
+        rows(Proposal).create(
             trainee=self.trainee, promoter_tutor=self.promoter_tutor, offer=self.offer
         )
         self.theirs = self.internship("COMPLETED", self.other_trainee, self.other_promoter_tutor)
@@ -395,7 +394,7 @@ class ErasureTests(WorldTestCase):
 
     def counts(self):
         return tuple(
-            model.objects.count()
+            rows(model).count()
             for model in (
                 User,
                 TraineeProfile,
@@ -408,13 +407,13 @@ class ErasureTests(WorldTestCase):
         )
 
     def test_nothing_about_the_trainee_is_left(self):
-        users = User.objects.count()
+        users = rows(User).count()
         with self.assertLogs("tirocinio_smart.services.admin", "WARNING") as logs:
             self.erase(" S1@Studenti.Ente.Test ")
         self.assertNotIn("s1@", "".join(logs.output).lower())
         self.assertEqual(self.counts(), (users - 1, 1, 1, 1, 0, 0, 0))
-        self.assertTrue(Internship.objects.filter(pk=self.theirs.pk).exists())
-        self.assertFalse(LoginSession.objects.filter(user_id=self.trainee.id).exists())
+        self.assertTrue(rows(Internship).filter(pk=self.theirs.pk).exists())
+        self.assertFalse(rows(LoginSession).filter(user_id=self.trainee.id).exists())
         self.assertEqual(self.get_me(self.tokens["access_token"]).status_code, 401)
         self.assertEqual(self.refresh(self.tokens["refresh_token"]).status_code, 400)
         self.assertEqual(Browser().sign_in(self.trainee.email, PASSWORD).status_code, 401)
@@ -462,16 +461,16 @@ class ErasureTests(WorldTestCase):
         with self.assertLogs(level="DEBUG") as logs:
             self.ok(self.admin, "POST", base + "/erase", {"confirmEmail": trainee.email}, 204)
 
-        rows = [(table, row.lower()) for table, row in database_rows()]
+        stored = [(table, row.lower()) for table, row in database_rows()]
         for trace in (*traces, "0777123456"):
             with self.subTest(trace=trace):
-                self.assertEqual([table for table, row in rows if trace in row], [])
+                self.assertEqual([table for table, row in stored if trace in row], [])
                 self.assertNotIn(trace, "\n".join(logs.output).lower())
 
     def test_all_or_nothing(self):
         before = self.counts()
         with (
-            mock.patch("tirocinio_smart.models.User.delete", side_effect=RuntimeError),
+            failing_delete(User),
             self.assertLogs("api.main", "ERROR"),
         ):
             self.erase(status=500)
@@ -489,7 +488,7 @@ class ErasureTests(WorldTestCase):
             "NOT_A_TRAINEE",
             {"confirmEmail": self.promoter_tutor.email},
         )
-        Internship.objects.filter(pk=self.past.pk).update(status="ACTIVE")
+        rows(Internship).filter(pk=self.past.pk).update(status="ACTIVE")
         self.assertEqual(self.erase(status=409)["code"], "TRAINEE_HAS_ACTIVE_INTERNSHIP")
         self.assertEqual(self.counts(), before)
 
@@ -499,7 +498,7 @@ class UndoneActionTests(WorldTestCase):
 
     def state(self):
         models = (User, HostOrganization, TraineeProfile, Internship, Notification)
-        return [list(model.objects.order_by("pk").values()) for model in models]
+        return [list(rows(model).order_by("pk").values()) for model in models]
 
     def assert_undone(self, method, path, body=None, target="managed_users"):
         self.bearer(self.admin)
@@ -515,7 +514,7 @@ class UndoneActionTests(WorldTestCase):
         self.assert_undone("POST", "/api/users", person())
         self.assert_undone("POST", "/api/users", trainee())
         with (
-            mock.patch.object(HostOrganization.objects, "create", side_effect=RuntimeError),
+            failing_insert(HostOrganization),
             self.assertLogs("api.main", "ERROR"),
         ):
             before = self.state()

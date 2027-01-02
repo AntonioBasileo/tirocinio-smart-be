@@ -1,11 +1,7 @@
 #!/usr/bin/env python
-"""Django management commands."""
+"""The commands of the server: `python manage.py --help`."""
 
-import os
-import sys
-
-from django.core.management import execute_from_command_line
+from tirocinio_smart.commands import main
 
 if __name__ == "__main__":
-    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-    execute_from_command_line(sys.argv)
+    main()

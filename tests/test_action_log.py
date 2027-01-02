@@ -4,13 +4,12 @@ import io
 import logging
 import re
 import sys
-from unittest import mock
+from unittest import TestCase, mock
 
-from django.test import SimpleTestCase
-from django.utils import timezone
-
+from tests.orm import bare_user, failing_delete, failing_insert, failing_write, reload, rows
 from tests.test_config import load_settings
 from tests.world import WorldTestCase, app_settings_body, make_entry, offer_body
+from tirocinio_smart import clock
 from tirocinio_smart.models import (
     AppSettings,
     HostOrganization,
@@ -75,7 +74,7 @@ class LineTests(ActionLogTestCase):
         body = {"name": "Nuova", "vatNumber": "IT9", "tutor": NEW | {"email": "z@nuova.test"}}
         made, found = self.act("POST", "/api/host-organizations", body, 201)
         organization = made["hostOrganization"]["id"]
-        first = User.objects.get(email="z@nuova.test")
+        first = rows(User).get(email="z@nuova.test")
         self.assertEqual(
             found,
             {
@@ -103,7 +102,7 @@ class LineTests(ActionLogTestCase):
             user=first.id,
             replacement=second,
         )
-        User.objects.filter(pk=self.other_host_tutor.pk).update(last_login=timezone.now())
+        rows(User).filter(pk=self.other_host_tutor.pk).update(last_login=clock.now())
         self.assert_line(
             "POST",
             f"/api/users/{self.other_host_tutor.id}/deactivate",
@@ -134,7 +133,7 @@ class LineTests(ActionLogTestCase):
         )
 
     def test_passwords_deactivations_and_reactivations(self):
-        second = User.objects.create_user("admin2@ente.test", role=Role.ADMIN)
+        second = bare_user("admin2@ente.test", role=Role.ADMIN)
         for user, role in ((self.promoter_tutor, "promoter_tutor"), (second, "admin")):
             with self.subTest(role=role):
                 base = f"/api/users/{user.id}"
@@ -157,7 +156,7 @@ class LineTests(ActionLogTestCase):
         )
 
     def test_a_promoter_tutor_without_trainees_names_no_replacement(self):
-        lonely = User.objects.create_user("lonely@ente.test", role=Role.PROMOTER_TUTOR)
+        lonely = bare_user("lonely@ente.test", role=Role.PROMOTER_TUTOR)
         body = {"replacementPromoterTutorId": str(self.promoter_tutor.id)}
         path = f"/api/users/{lonely.id}/deactivate"
         self.assert_line("POST", path, "deactivate_promoter_tutor", body, user=lonely.id)
@@ -215,7 +214,7 @@ class TraineeLineTests(ActionLogTestCase):
         }
         with self.assertLogs("tirocinio_smart", "DEBUG") as logs:
             made = self.assert_line_in("POST", "/api/users", "create_trainee", body, 201)
-            trainee = User.objects.get(pk=made["user"]["id"])
+            trainee = rows(User).get(pk=made["user"]["id"])
             temporary = made["temporaryPassword"]
             base = f"/api/users/{trainee.id}"
             number = {"traineeCode": "0777999999"}
@@ -223,7 +222,7 @@ class TraineeLineTests(ActionLogTestCase):
             made = self.assert_line_in(
                 "POST", base + "/temporary-password", "reset_password_trainee"
             )
-            User.objects.filter(pk=trainee.pk).update(status=User.Status.DISABLED)
+            rows(User).filter(pk=trainee.pk).update(status=User.Status.DISABLED)
             again = self.assert_line_in("POST", base + "/reactivate", "reactivate_trainee")
             running = self.internship("ACTIVE", trainee)
             make_entry(running)
@@ -311,16 +310,18 @@ class NoLineTests(ActionLogTestCase):
     def test_an_action_undone(self):
         promoter_tutor = f"/api/users/{self.promoter_tutor.id}"
         trainee = f"/api/users/{self.trainee.id}"
-        second = User.objects.create_user(
-            "off@ente.test", role=Role.PROMOTER_TUTOR, status="DISABLED"
-        )
+        second = bare_user("off@ente.test", role=Role.PROMOTER_TUTOR, status="DISABLED")
         host_organization = f"/api/host-organizations/{self.host_organization.id}"
         running = self.internship("ACTIVE", self.other_trainee, self.other_promoter_tutor)
         staff = NEW | {"email": "n@ente.test", "role": "PROMOTER_TUTOR"}
         firm = {"name": "x", "vatNumber": "IT9", "tutor": NEW | {"email": "n@x.test"}}
         offer = f"/api/offers/{self.offer.id}"
-        after_record = (admin_services, "managed_users")
-        for method, path, body, (target, name) in (
+
+        def broken(target, name):
+            return lambda: mock.patch.object(target, name, side_effect=RuntimeError)
+
+        after_record = broken(admin_services, "managed_users")
+        for method, path, body, failure in (
             ("POST", "/api/users", staff, after_record),
             ("POST", promoter_tutor + "/temporary-password", None, after_record),
             (
@@ -335,9 +336,9 @@ class NoLineTests(ActionLogTestCase):
                 "POST",
                 trainee + "/erase",
                 {"confirmEmail": self.trainee.email},
-                (User, "delete"),
+                lambda: failing_delete(User),
             ),
-            ("POST", "/api/host-organizations", firm, (HostOrganization.objects, "create")),
+            ("POST", "/api/host-organizations", firm, lambda: failing_insert(HostOrganization)),
             (
                 "POST",
                 host_organization + "/tutors",
@@ -348,36 +349,36 @@ class NoLineTests(ActionLogTestCase):
                 "PUT",
                 "/api/settings/app",
                 app_settings_body(feedback=False),
-                (AppSettings, "save"),
+                lambda: failing_write(AppSettings),
             ),
             (
                 "PUT",
                 host_organization + "/agreement",
                 {"status": "INACTIVE"},
-                (catalog_services, "remove_pending"),
+                broken(catalog_services, "remove_pending"),
             ),
             (
                 "PUT",
                 "/api/settings/internship-hours",
                 {"hours": 7},
-                (InternshipHoursSettings, "save"),
+                lambda: failing_write(InternshipHoursSettings),
             ),
             (
                 "PUT",
                 offer,
                 offer_body(status="CLOSED"),
-                (catalog_services, "remove_pending"),
+                broken(catalog_services, "remove_pending"),
             ),
             (
                 "POST",
                 f"/api/internships/{running.id}/interrupt",
                 {"reason": "x"},
-                (admin_services.internships, "internship"),
+                broken(admin_services.internships, "internship"),
             ),
         ):
             with (
                 self.subTest(method=method, path=path),
-                mock.patch.object(target, name, side_effect=RuntimeError),
+                failure(),
                 self.assertLogs("api.main", "ERROR"),
                 self.assertNoLogs(LOGGER, "DEBUG"),
             ):
@@ -388,13 +389,13 @@ class RaisingLoggerTests(ActionLogTestCase):
     """The action is committed, and its answer may be the only place of a password."""
 
     def test_the_answer_stays_whole(self):
-        off = User.objects.create_user("off@ente.test", role=Role.PROMOTER_TUTOR, status="DISABLED")
+        off = bare_user("off@ente.test", role=Role.PROMOTER_TUTOR, status="DISABLED")
         staff = NEW | {"email": "n@ente.test", "role": "PROMOTER_TUTOR"}
         host_tutor = NEW | {"email": "n@x.test"}
         given = []
         with (
             mock.patch.object(logging.getLogger(LOGGER), "warning", side_effect=RuntimeError),
-            self.assertLogs("django.db.backends.base", "ERROR") as logs,
+            self.assertLogs("tirocinio_smart.db", "ERROR") as logs,
         ):
             for method, path, body, status in (
                 ("POST", "/api/users", staff, 201),
@@ -413,7 +414,7 @@ class RaisingLoggerTests(ActionLogTestCase):
         self.assertEqual(len(logs.records), 4)
         emails = ("n@ente.test", self.trainee.email, off.email, "n@x.test")
         for email, temporary in zip(emails, given, strict=True):
-            user = User.objects.get(email=email)
+            user = rows(User).get(email=email)
             self.assertTrue(user.must_change_password)
             self.assertTrue(user.check_password(temporary))
             self.assertNotIn(temporary, "".join(logs.output))
@@ -436,29 +437,30 @@ class BrokenLogTests(ActionLogTestCase):
             made = self.ok(self.admin, "POST", "/api/users", body, 201)
             self.ok(self.admin, "POST", f"/api/users/{self.promoter_tutor.id}/temporary-password")
         self.assertIn("Logging error", errors.getvalue())  # The write was tried, and failed.
-        self.assertTrue(User.objects.filter(pk=made["user"]["id"]).exists())
-        self.promoter_tutor.refresh_from_db()
+        self.assertTrue(rows(User).filter(pk=made["user"]["id"]).exists())
+        reload(self.promoter_tutor)
         self.assertTrue(self.promoter_tutor.must_change_password)
         for trace in (made["temporaryPassword"], "n@ente.test", "Zelinda"):
             self.assertNotIn(trace, errors.getvalue())
 
 
-class ServerConfigurationTests(SimpleTestCase):
+class ServerConfigurationTests(TestCase):
     """A child process: the configuration of the logs as the server applies it."""
 
     def test_written_once_on_the_standard_error_with_debug_off(self):
         code = """
 import types, uvicorn
-from django.db import transaction
+import config.test_settings
 uvicorn.Config("config.asgi:app", log_level="error").load()
-from django.conf import settings
+from config import settings
+from tirocinio_smart.db import atomic, new_session
 from tirocinio_smart.services.common import audit
 assert settings.DEBUG is False
-with transaction.atomic():
-    audit.record(types.SimpleNamespace(pk="probe"), "before_commit")
+with new_session() as session, atomic(session):
+    audit.record(session, types.SimpleNamespace(pk="probe"), "before_commit")
     print("not committed yet", file=__import__("sys").stderr, flush=True)
 """
-        result = load_settings(code, DJANGO_SETTINGS_MODULE="config.test_settings")
+        result = load_settings(code)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         line = "WARNING " + LOGGER + ": Administrator action: admin=probe action=before_commit"
         self.assertEqual(result.stderr.count(line), 1, result.stderr)

@@ -9,12 +9,13 @@ import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from django.db import connections
+from sqlalchemy import text
+
+from config import settings
 
 logger = logging.getLogger(__name__)
 
 # Seconds. The timeout of the probe must be longer than the deadline.
-NETWORK_TIMEOUT = 2
 DEADLINE = 2.5
 FRESH_FOR = 5.0
 
@@ -25,22 +26,20 @@ _started = 0.0
 
 
 def database_answers() -> bool:
-    """Asks with a connection of its own, which gives up much sooner than those of the requests."""
-    connection = connections["default"].copy()
-    if connection.vendor == "mysql":
-        connection.settings_dict["OPTIONS"] |= dict.fromkeys(
-            ("connect_timeout", "read_timeout", "write_timeout"), NETWORK_TIMEOUT
-        )
+    """Asks with a connection of its own, which gives up much sooner than those of the requests
+    (config.database)."""
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT 1")
+        engine = settings.create_probe_engine()
+        try:
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        finally:
+            engine.dispose()
         return True
     except Exception as error:  # Whatever it is, the application cannot serve.
         # Only the type: the message can name the server and the user.
         logger.warning("Database not reachable: %s", type(error).__name__)
         return False
-    finally:
-        connection.close()
 
 
 async def ready() -> bool:

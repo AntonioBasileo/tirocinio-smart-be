@@ -1,43 +1,47 @@
 """The create_frontend_client command."""
 
-from io import StringIO
+from unittest import TestCase
 
-from django.core.management import CommandError, call_command
-from django.test import TestCase
-from oauth2_provider.models import get_application_model
-
-from tests.support import CLIENT_ID, REDIRECT_URI
+from tests.orm import rows
+from tests.support import CLIENT_ID, REDIRECT_URI, reset_database, run_command
+from tirocinio_smart.models import OAuthClient
 
 
 class CreateFrontendClientTests(TestCase):
-    def run_command(self, *uris):
-        call_command("create_frontend_client", *uris, stdout=StringIO())
+    def setUp(self):
+        reset_database()
 
-    def test_creates_a_public_authorization_code_client(self):
-        self.run_command(REDIRECT_URI)
-        client = get_application_model().objects.get()
+    def create(self, *uris):
+        return run_command("create_frontend_client", *uris)
+
+    def refused(self, *uris):
+        with self.assertRaises(SystemExit) as raised:
+            self.create(*uris)
+        self.assertTrue(str(raised.exception.code).startswith("Error: "), raised.exception.code)
+
+    def test_creates_the_client_of_the_front_end_without_a_secret(self):
+        self.create(REDIRECT_URI)
+        client = rows(OAuthClient).get()
         self.assertEqual(client.client_id, CLIENT_ID)
-        self.assertEqual(client.client_type, "public")
-        self.assertEqual(client.authorization_grant_type, "authorization-code")
         self.assertEqual(client.redirect_uris, REDIRECT_URI)
-        self.assertTrue(client.skip_authorization)
+        # A public client: there is nowhere to write a secret, nor another grant.
+        columns = set(OAuthClient.__table__.columns.keys())
+        self.assertFalse({c for c in columns if "secret" in c or "grant" in c})
 
     def test_running_again_updates_the_same_client(self):
-        self.run_command(REDIRECT_URI)
-        first = get_application_model().objects.get().pk
+        self.create(REDIRECT_URI)
+        first = rows(OAuthClient).get().client_id
         other = "https://other.example.test/cb"
-        self.run_command(REDIRECT_URI, other)
-        client = get_application_model().objects.get()
-        self.assertEqual(client.pk, first)
+        self.create(REDIRECT_URI, other)
+        client = rows(OAuthClient).get()
+        self.assertEqual(client.client_id, first)
         self.assertEqual(client.redirect_uris, f"{REDIRECT_URI} {other}")
 
     def test_http_redirect_is_refused_outside_debug(self):
-        with self.assertRaises(CommandError):
-            self.run_command("http://localhost:4200/auth/callback")
-        self.assertFalse(get_application_model().objects.exists())
+        self.refused("http://localhost:4200/auth/callback")
+        self.assertFalse(rows(OAuthClient).exists())
 
     def test_refused_update_keeps_the_previous_redirect(self):
-        self.run_command(REDIRECT_URI)
-        with self.assertRaises(CommandError):
-            self.run_command("not-a-uri")
-        self.assertEqual(get_application_model().objects.get().redirect_uris, REDIRECT_URI)
+        self.create(REDIRECT_URI)
+        self.refused("not-a-uri")
+        self.assertEqual(rows(OAuthClient).get().redirect_uris, REDIRECT_URI)

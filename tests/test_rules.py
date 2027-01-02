@@ -1,8 +1,7 @@
 """Unit tests of the domain rules (no database)."""
 
 from datetime import date, time
-
-from django.test import SimpleTestCase
+from unittest import TestCase
 
 from tirocinio_smart.rules import (
     RuleViolation,
@@ -15,7 +14,7 @@ from tirocinio_smart.rules import (
 TODAY = date(2026, 12, 30)
 
 
-class SkillTests(SimpleTestCase):
+class SkillTests(TestCase):
     def assert_violation(self, code, skills):
         with self.assertRaises(RuleViolation) as caught:
             clean_skills(skills)
@@ -40,7 +39,7 @@ class SkillTests(SimpleTestCase):
         self.assert_violation("SKILL_TOO_LONG", ["a" * 51])
 
 
-class RegisterRuleTests(SimpleTestCase):
+class RegisterRuleTests(TestCase):
     def assert_violation(self, code, day, start, end):
         with self.assertRaises(RuleViolation) as caught:
             entry_minutes(day, start, end, TODAY)

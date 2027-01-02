@@ -7,6 +7,7 @@ from fastapi.routing import iter_route_contexts
 
 from api.main import create_app
 from api.security import access_of
+from tests.orm import reload, rows
 from tests.test_api import EXPECTED_PROTECTED, EXPECTED_PUBLIC, declared_routes
 from tests.world import WorldTestCase, entry_body, make_entry, offer_body
 from tirocinio_smart.models import (
@@ -91,10 +92,10 @@ class RoleMatrixTests(WorldTestCase):
 
     def test_each_route_declares_the_roles_of_the_matrix(self):
         declared = {
-            (method, route.path): access_of(route).roles or frozenset(ALL)
+            (method, route.path): access_of(route.original_route).roles or frozenset(ALL)
             for route in iter_route_contexts(create_app().routes)
             for method in route.methods
-            if not access_of(route).public
+            if not access_of(route.original_route).public
         }
         self.assertEqual(declared, {key: frozenset(roles) for key, roles in MATRIX.items()})
 
@@ -136,7 +137,7 @@ class OwnershipTests(WorldTestCase):
 
     def snapshot(self):
         models = (Internship, RegisterEntry, Feedback, Proposal, Offer, Notification, User)
-        return [list(model.objects.order_by("pk").values()) for model in models]
+        return [list(rows(model).order_by("pk").values()) for model in models]
 
     def test_internships_register_and_feedback_of_others(self):
         base = "/api/internships/{i}"
@@ -206,13 +207,13 @@ class OwnershipTests(WorldTestCase):
             "ENTRY_CHANGED",
             {"version": 1, "reason": "no"},
         )
-        self.entry.refresh_from_db()
+        reload(self.entry)
         self.assertEqual((self.entry.status, self.entry.version), ("PENDING", 1))
 
     def test_offers_trainees_and_notifications_of_others(self):
         offer = {"o": self.offer.id}
         trainee = {"s": self.trainee.id}
-        notification = Notification.objects.create(user=self.trainee, type="HOURS_REACHED")
+        notification = rows(Notification).create(user=self.trainee, type="HOURS_REACHED")
         self.assert_hidden(self.other_host_tutor, "GET", "/api/offers/{o}", offer)
         self.assert_hidden(self.other_host_tutor, "PUT", "/api/offers/{o}", offer, offer_body())
         self.assert_hidden(self.other_host_tutor, "GET", "/api/offers/{o}/pending-requests", offer)
@@ -230,9 +231,9 @@ class OwnershipTests(WorldTestCase):
             "NOT_FOUND",
             {"traineeId": str(self.trainee.id), "offerId": str(self.offer.id)},
         )
-        notification.refresh_from_db()
+        reload(notification)
         self.assertIsNone(notification.read_at)
-        self.assertFalse(Proposal.objects.exists())
+        self.assertFalse(rows(Proposal).exists())
 
     def test_lists_only_hold_what_is_mine(self):
         def ids(user, path):

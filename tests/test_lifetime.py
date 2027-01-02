@@ -3,12 +3,16 @@
 from datetime import timedelta
 from urllib.parse import urlsplit
 
-from django.utils import timezone
-from oauth2_provider.models import get_access_token_model
-
 from api.auth import COOKIE
+from tests.orm import rows
 from tests.support import OAuthTestCase, frozen_at, make_user, pkce_pair
-from tirocinio_smart.models import AccessEpoch, CodeLogin, LoginSession, RefreshFamily
+from tirocinio_smart import clock
+from tirocinio_smart.models import (
+    AccessToken,
+    AuthorizationCode,
+    LoginSession,
+    RefreshToken,
+)
 
 EIGHT_HOURS = timedelta(hours=8)
 SECOND = timedelta(seconds=1)
@@ -18,7 +22,7 @@ class LoginLifetimeTests(OAuthTestCase):
     def setUp(self):
         super().setUp()
         self.user = make_user()
-        self.start = timezone.now()
+        self.start = clock.now()
         with frozen_at(self.start):
             self.assertEqual(self.sign_in(self.user.email).status_code, 200)
 
@@ -63,7 +67,7 @@ class LoginLifetimeTests(OAuthTestCase):
                 self.assertGreater(tokens["expires_in"], 290)
                 self.assertLessEqual(tokens["expires_in"], 300)
                 self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
-            latest = max(t.expires for t in get_access_token_model().objects.all())
+            latest = max(t.expires_at for t in rows(AccessToken))
             self.assertLessEqual(latest, self.start + EIGHT_HOURS)
         with self.at(EIGHT_HOURS + SECOND):
             self.assertEqual(self.get_me(tokens["access_token"]).status_code, 401)
@@ -79,7 +83,7 @@ class LoginLifetimeTests(OAuthTestCase):
         with self.at(timedelta(hours=1)):
             self.sign_in(self.user.email)
             self.assertNotEqual(self.client.cookies[COOKIE].value, old)
-            self.assertEqual(LoginSession.objects.count(), 1)
+            self.assertEqual(rows(LoginSession).count(), 1)
             new = self.client.cookies[COOKIE].value
             self.client.cookies[COOKIE] = old
             self.assert_needs_password()
@@ -88,21 +92,24 @@ class LoginLifetimeTests(OAuthTestCase):
             self.code_from_session()
 
     def test_an_old_sign_in_is_refused_even_if_the_row_has_not_expired(self):
-        LoginSession.objects.update(authenticated_at=self.start - EIGHT_HOURS - SECOND)
+        rows(LoginSession).update(authenticated_at=self.start - EIGHT_HOURS - SECOND)
         self.assert_needs_password()
 
     def test_forged_cookie(self):
         self.client.cookies[COOKIE] = "forged"
         self.assert_needs_password()
 
-    def test_anything_without_its_record_is_refused(self):
+    def test_each_record_carries_the_end_of_its_sign_in_and_its_epoch(self):
+        """Refused by what is written in it, whatever its own expiry says."""
         tokens = self.issue()
         code = self.code_from_session()
-        CodeLogin.objects.all().delete()
+        old = self.start - EIGHT_HOURS - SECOND
+        rows(AuthorizationCode).update(authenticated_at=old)
         self.assertEqual(self.exchange(*code).status_code, 400)
-        RefreshFamily.objects.all().delete()
+        rows(RefreshToken).update(authenticated_at=old)
         self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 400)
-        AccessEpoch.objects.all().delete()
+        self.assertEqual(self.get_me(tokens["access_token"]).status_code, 200)
+        rows(AccessToken).update(session_epoch=self.user.session_epoch + 1)
         self.assertEqual(self.get_me(tokens["access_token"]).status_code, 401)
 
     def test_records_of_ended_sign_ins_are_purged(self):
@@ -111,10 +118,10 @@ class LoginLifetimeTests(OAuthTestCase):
         with self.at(EIGHT_HOURS + SECOND):
             self.sign_in(self.user.email)
             self.code_from_session()
-            self.assertEqual(LoginSession.objects.count(), 1)
-            self.assertEqual(CodeLogin.objects.count(), 1)
-            self.assertFalse(RefreshFamily.objects.exists())
-            self.assertFalse(AccessEpoch.objects.exists())
+            self.assertEqual(rows(LoginSession).count(), 1)
+            self.assertEqual(rows(AuthorizationCode).count(), 1)
+            self.assertFalse(rows(RefreshToken).exists())
+            self.assertFalse(rows(AccessToken).exists())
 
     def test_every_token_answer_says_how_long_the_sign_in_still_lasts(self):
         whole = int(EIGHT_HOURS.total_seconds())

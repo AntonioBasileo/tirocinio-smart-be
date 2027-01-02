@@ -9,9 +9,11 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from django.db import transaction
-from django.utils import timezone
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
+from tirocinio_smart import clock
+from tirocinio_smart.db import atomic, one, transactional
 from tirocinio_smart.models import User
 from tirocinio_smart.rules import RuleViolation
 from tirocinio_smart.services.common import accounts
@@ -28,21 +30,20 @@ class Credential:
     expires_at: datetime
 
 
-def issue(user: User) -> Credential:
-    """Gives the user a new temporary password, which ends every sign-in and token. Call it in a
-    transaction."""
+@transactional
+def issue(session: Session, user: User) -> Credential:
+    """Gives the user a new temporary password, which ends every sign-in and token."""
     password = "".join(secrets.choice(ALPHABET) for _ in range(LENGTH))
-    expires_at = timezone.now() + LIFETIME
+    expires_at = clock.now() + LIFETIME
     user.set_password(password)
-    user.save(update_fields=["password"])
-    # After the save, which takes any new password as chosen by its owner.
-    User.objects.filter(pk=user.pk).update(temporary_password_expires_at=expires_at)
+    # After set_password, which takes any new password as chosen by its owner.
     user.temporary_password_expires_at = expires_at
+    accounts.sign_out_everywhere(session, user)
     return Credential(password, expires_at)
 
 
 def _refuse_expired(user: User) -> None:
-    if user.temporary_password_expires_at <= timezone.now():
+    if user.temporary_password_expires_at <= clock.now():
         raise RuleViolation("TEMPORARY_PASSWORD_EXPIRED")
 
 
@@ -54,23 +55,25 @@ def refuse_sign_in(user: User) -> None:
         raise RuleViolation("PASSWORD_CHANGE_REQUIRED")
 
 
-def choose(email: str, temporary: str, new: str, address: str) -> User | None:
+def choose(session: Session, email: str, temporary: str, new: str, address: str) -> User | None:
     """Replaces a temporary password with the one chosen by its owner. None for wrong credentials.
     The attempts are limited as those of the sign-in."""
-    user = accounts.check_password(email, temporary, address)
+    user = accounts.check_password(session, email, temporary, address)
     if user is None:
         return None
-    with transaction.atomic():
-        locked = User.objects.select_for_update().get(pk=user.pk)
+    # Taken now: the locked read below refreshes this same object.
+    epoch = user.session_epoch
+    with atomic(session):
+        locked = one(session, select(User).where(User.id == user.id).with_for_update())
         # Changed meanwhile: another temporary password, a deactivation or a twin request.
-        if not (locked.is_active and locked.session_epoch == user.session_epoch):
+        if not (locked.is_active and locked.session_epoch == epoch):
             return None
         if not locked.must_change_password:
             raise RuleViolation("PASSWORD_ALREADY_CHOSEN")
         _refuse_expired(locked)
         if new == temporary:
             raise accounts.WeakPassword(["password_unchanged"], "newPassword")
-        accounts.check_new_password(new, locked, "newPassword")
+        accounts.check_new_password(new, "newPassword")
         locked.set_password(new)
-        locked.save(update_fields=["password"])
+        accounts.sign_out_everywhere(session, locked)
     return locked

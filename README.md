@@ -1,7 +1,7 @@
 # tirocinio-smart-be
 
-Back end di Tirocinio Smart: Python 3.14, Django 5.2 (ORM, utenti, migrazioni, server OAuth2), FastAPI
-(API REST sotto `/api`).
+Back end di Tirocinio Smart: Python 3.14, FastAPI (API REST sotto `/api`), SQLAlchemy 2.1 con le
+migrazioni di Alembic, server OAuth2 su oauthlib.
 Database: solo MySQL. Il contratto con il front end sta nel repository `tirocinio-smart-fe`.
 
 È un'applicazione generica per la gestione dei tirocini: ogni ente promotore ha la propria copia, con il
@@ -33,7 +33,7 @@ approva il registro, a monte ore raggiunto. Può finire `REJECTED`, `CANCELLED` 
 Nel registro delle presenze si inseriscono e si correggono solo giornate dal giorno in cui il tirocinio è
 diventato attivo (`startedAt`, data italiana) fino a oggi.
 
-L'elenco degli endpoint, ciascuno con chi può chiamarlo, è nei file di `api/routes/`; con `DJANGO_DEBUG=true` lo schema completo, con corpi e
+L'elenco degli endpoint, ciascuno con chi può chiamarlo, è nei file di `api/routes/`; con `APP_DEBUG=true` lo schema completo, con corpi e
 risposte, è in `GET /api/openapi.json`.
 
 ### Accesso
@@ -155,9 +155,9 @@ formato OAuth2. Si controlla prima il ruolo (403), poi la proprietà: ciò che n
 | Cartella | Contenuto |
 | --- | --- |
 | `config/` | impostazioni, database, punto di ingresso ASGI |
-| `tirocinio_smart/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), comandi |
+| `tirocinio_smart/` | `models/`, `services/`, `validators/` (divisi per ruolo), migrazioni, regole di dominio (`rules.py`), OAuth2 (`oauth.py`), limiti ai tentativi (`throttle.py`), sessioni e transazioni (`db.py`), password (`passwords.py`), comandi (`commands.py`) |
 | `scripts/` | `start.sh`, l'avvio del server (usato dall'immagine) |
-| `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (interceptor), `security.py` (chi può chiamare una rotta), `routing.py` (base dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
+| `api/` | `main.py` (applicazione, middleware, errori), `auth.py` (cookie e controllo di `Origin`), `security.py` (chi può chiamare una rotta), `database.py` (sessione del database), `routing.py` (parti comuni dei router), `routes/`, `schemas/` (divisi per ruolo), `presenters.py` |
 
 ## Installazione
 
@@ -173,7 +173,7 @@ cartella del progetto: **è letto da solo** da `config/settings.py`, quindi da q
 che carica le impostazioni (`manage.py`, il server, PyCharm, script propri).
 
 > **`.env.example` contiene i valori veri.** In questo progetto, al contrario di quanto suggerisce il nome,
-> non è un modello da condividere: contiene password e chiave segreta. Git lo ignora (riga
+> non è un modello da condividere: contiene password. Git lo ignora (riga
 > `/.env.example` di `.gitignore`, da non togliere: è l'unica protezione contro un commit per errore). Non
 > condividerlo, non copiarne il contenuto altrove, non aggiungerlo con `git add -f`, e proteggerlo con
 > `chmod 600 .env.example`.
@@ -185,19 +185,12 @@ Il repository non contiene un modello: creare il file con questo contenuto, da c
 > eseguirli.
 
 ```sh
-DJANGO_SECRET_KEY=''          # obbligatoria, vedi sotto
-DJANGO_DEBUG='true'           # solo in locale
+APP_DEBUG='true'              # solo in locale
 DB_HOST='localhost'
 DB_PORT='3306'
 DB_NAME=''                    # obbligatoria
 DB_USER=''                    # obbligatoria
 DB_PASSWORD=''                # obbligatoria
-```
-
-La chiave segreta si genera così, e si incolla tra gli apici di `DJANGO_SECRET_KEY`:
-
-```sh
-python3 -c 'import secrets; print(secrets.token_urlsafe(50))'
 ```
 
 Regole di lettura (sono in cima a `config/settings.py`):
@@ -216,10 +209,10 @@ Le altre variabili sono facoltative:
 
 | Variabile | Valore predefinito | Note |
 | --- | --- | --- |
-| `DJANGO_DEBUG` | `false` | |
-| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1` | separati da virgole; senza jolly fuori dallo sviluppo |
-| `DJANGO_CSRF_TRUSTED_ORIGINS` | vuoto | solo se l'origine del browser è diversa dall'host ricevuto |
-| `DJANGO_FRONTEND_URL` | `http://localhost:4200` con debug, altrimenti `https://` e il primo host | indirizzo del front end visto dal browser |
+| `APP_DEBUG` | `false` | |
+| `APP_ALLOWED_HOSTS` | `localhost,127.0.0.1` | separati da virgole; senza jolly fuori dallo sviluppo |
+| `APP_CSRF_TRUSTED_ORIGINS` | vuoto | solo se l'origine del browser è diversa dall'host ricevuto |
+| `APP_FRONTEND_URL` | `http://localhost:4200` con debug, altrimenti `https://` e il primo host | indirizzo del front end visto dal browser |
 
 ### Database
 
@@ -236,12 +229,12 @@ In `.env.example`, tra apici singoli spazi e simboli restano invariati, con due 
 il valore si scrive `\'` (per esempio `'it\'s'`) e una barra rovesciata `\\`. Senza nome, utente o password
 il server non parte e dice quale variabile manca, senza mostrare valori.
 
-In sviluppo su `http://localhost` serve `DJANGO_DEBUG=true`: senza, i cookie sono `Secure` e i redirect URI
+In sviluppo su `http://localhost` serve `APP_DEBUG=true`: senza, i cookie sono `Secure` e i redirect URI
 devono essere `https`.
 
 ### Preparare MySQL
 
-Serve MySQL **8.0.16 o successivo**: con versioni precedenti Django parte, ma MySQL ignora i vincoli
+Serve MySQL **8.0.16 o successivo**: con versioni precedenti l'applicazione parte, ma MySQL ignora i vincoli
 `CHECK`. Un amministratore del server crea database e utente (nomi di esempio):
 
 ```sql
@@ -259,11 +252,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES
   riservare a un secondo utente.
 - Le date sono salvate in UTC.
 
-L'applicazione ha una sola migrazione, `0001_initial`, e crea tabelle `tirocinio_smart_*`. I ruoli stanno
-nella colonna `role` di `tirocinio_smart_user`. Restano `auth_group`, `auth_group_permissions`,
-`auth_permission` e `django_content_type`, che l'applicazione non usa: le creano le migrazioni di Django
-stesso (l'app `django.contrib.auth` serve per `createsuperuser`, `changepassword` e l'accesso). Lasciarle
-come sono: non vanno eliminate a mano.
+L'applicazione ha una sola migrazione, `0001_initial` (Alembic), e crea tabelle `tirocinio_smart_*`. I ruoli stanno
+nella colonna `role` di `tirocinio_smart_user`. Oltre a quelle c'è solo `alembic_version`, che ricorda le
+migrazioni eseguite.
 
 **Se `migrate` si interrompe a metà su MySQL, non rilanciarlo:** MySQL non annulla le modifiche alle tabelle
 già fatte, quindi il database resta a metà. Sul primo avvio eliminare e ricreare il database; in seguito
@@ -302,9 +293,8 @@ CREATE DATABASE tirocinio_smart CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci
 `backup.sql` contiene dati personali: proteggerlo e cancellarlo quando non serve più. I `GRANT` sul nome del
 database restano validi dopo `DROP DATABASE`.
 
-Su un database con le tabelle della versione precedente `migrate` non modifica nulla e si ferma con
-`InconsistentMigrationHistory: Migration oauth2_provider.0001_initial is applied before its dependency
-tirocinio_smart.0001_initial`: significa che il database non è stato ricreato.
+Un database con le tabelle di una versione precedente (anche quella con Django) non è convertito: va
+ricreato vuoto.
 
 ### Aggiornamento
 
@@ -315,7 +305,7 @@ avviare il nuovo back end e pubblicare il nuovo front end.
 ## Avvio
 
 Una volta sola: [installare](#installazione) le dipendenze, [preparare MySQL](#preparare-mysql) e compilare
-`.env.example` (vedi [Configurazione](#configurazione), con `DJANGO_DEBUG='true'` in locale). Poi, dalla cartella del
+`.env.example` (vedi [Configurazione](#configurazione), con `APP_DEBUG='true'` in locale). Poi, dalla cartella del
 progetto:
 
 ```sh
@@ -336,14 +326,13 @@ PATH="$PWD/.venv/bin:$PATH" scripts/start.sh --host 127.0.0.1
 
 La configurazione è la stessa (`.env.example` o variabili d'ambiente), quindi si collega a quel database. Senza
 `--host 127.0.0.1` il server ascolta su tutte le interfacce, ed è raggiungibile dalla rete: con
-`DJANGO_DEBUG='true'` va evitato. Gli argomenti dello script passano a uvicorn.
+`APP_DEBUG='true'` va evitato. Gli argomenti dello script passano a uvicorn.
 
 **PyCharm:** anche i pulsanti Run e Debug leggono `.env.example`, senza configurare variabili. Per il server creare
 una configurazione Python con "module name" `uvicorn`, parametri `config.asgi:app --port 8080` e cartella di
-lavoro la radice del progetto. Non usare `runserver` né la configurazione "Django server": le API sono
-FastAPI.
+lavoro la radice del progetto. Non serve la configurazione "Django server": il progetto non usa Django.
 
-`createsuperuser` chiede email, nome, cognome e password. `create_frontend_client` registra il client
+`createsuperuser` chiede email, nome, cognome e password, e va lanciato in un terminale. `create_frontend_client` registra il client
 OAuth2 con l'indirizzo di ritorno del front end: senza, l'accesso non funziona.
 
 Il front end chiama il back end dalla stessa origine, senza CORS: in locale il proxy di Angular inoltra
@@ -364,7 +353,7 @@ raggiungono. L'ingress non deve inoltrare `/health` né riscrivere i percorsi.
 
 Un token inviato a questi due indirizzi è ignorato, senza cercarlo nel database.
 
-Il controllo su `DJANGO_ALLOWED_HOSTS` vale anche qui, e le sonde chiamano l'IP del pod: ognuna deve
+Il controllo su `APP_ALLOWED_HOSTS` vale anche qui, e le sonde chiamano l'IP del pod: ognuna deve
 dichiarare in `Host` uno dei nomi ammessi. `timeoutSeconds` deve superare i 2,5 secondi:
 
 ```yaml
@@ -374,7 +363,7 @@ livenessProbe:
     port: 8080
     httpHeaders:
       - name: Host
-        value: tirocini.example.org   # uno dei nomi di DJANGO_ALLOWED_HOSTS
+        value: tirocini.example.org   # uno dei nomi di APP_ALLOWED_HOSTS
   timeoutSeconds: 3
 readinessProbe:
   httpGet:
@@ -413,13 +402,12 @@ docker build --platform linux/amd64 -t tirocinio-smart-be .   # per un cluster a
 
 ### Variabili
 
-- Segrete (da un Secret): `DJANGO_SECRET_KEY`, `DB_USER`, `DB_PASSWORD`. La chiave è
-  uguale tra le repliche di una stessa installazione e **diversa per ogni ente**.
+- Segrete (da un Secret): `DB_USER`, `DB_PASSWORD`.
 - Obbligatorie: `DB_NAME`, `DB_HOST`, `DB_SSL_CA` (percorso del certificato, montato come file leggibile
-  dall'utente 10001; serve per ogni database non su loopback), `DJANGO_ALLOWED_HOSTS` (il nome pubblico),
-  `DJANGO_FRONTEND_URL` (in `https`), `FORWARDED_ALLOW_IPS`.
-- Facoltative: `DB_PORT`, `DJANGO_CSRF_TRUSTED_ORIGINS`.
-- `DJANGO_DEBUG` non va impostata.
+  dall'utente 10001; serve per ogni database non su loopback), `APP_ALLOWED_HOSTS` (il nome pubblico),
+  `APP_FRONTEND_URL` (in `https`), `FORWARDED_ALLOW_IPS`.
+- Facoltative: `DB_PORT`, `APP_CSRF_TRUSTED_ORIGINS`.
+- `APP_DEBUG` non va impostata.
 
 ### Una copia per ogni ente
 
@@ -428,7 +416,7 @@ Ogni ente ha la sua installazione, con la stessa immagine. Per ciascuna servono:
 - un **database proprio** e un **utente del database proprio**, con permessi solo su quello (il server MySQL
   può essere lo stesso);
 - un **Secret** e un **ConfigMap** propri (le [variabili](#variabili)), per esempio in un namespace dedicato;
-- un **nome di sito proprio**, in `DJANGO_ALLOWED_HOSTS` e `DJANGO_FRONTEND_URL`. Più enti sullo stesso nome
+- un **nome di sito proprio**, in `APP_ALLOWED_HOSTS` e `APP_FRONTEND_URL`. Più enti sullo stesso nome
   con percorsi diversi non sono supportati: percorsi `/api` e cookie di accesso coinciderebbero;
 - `migrate` a ogni rilascio che ne ha, e una volta `createsuperuser` e `create_frontend_client` con il nome
   del sito di quell'ente (vedi [sotto](#migrazioni-e-primo-avvio)).
@@ -439,7 +427,7 @@ permessi dell'utente del database limitati al proprio la proteggono da questo er
 - Nei `GRANT` di MySQL, sul nome del database `_` e `%` sono caratteri jolly: evitarli nei nomi, o scrivere
   `\_` (per esempio ``ON `tirocinio\_ente`.*``), altrimenti il permesso può valere anche per altri database.
 - Prima del primo `migrate` di ogni ente controllare `DB_NAME` e `DB_USER`: devono essere i suoi.
-- `DJANGO_CSRF_TRUSTED_ORIGINS` non deve mai contenere siti di altri enti.
+- `APP_CSRF_TRUSTED_ORIGINS` non deve mai contenere siti di altri enti.
 - Con un server MySQL in comune, dare a ogni utente un limite di connessioni (`MAX_USER_CONNECTIONS`),
   sufficiente per le sue repliche (vedi [Note per il cluster](#note-per-il-cluster)).
 
@@ -475,13 +463,13 @@ ridotto o disattivato.
 - Log raccolti in un sistema centrale, con accesso limitato e una durata di conservazione stabilita:
   contengono indirizzi dei client e id degli amministratori.
 - NetworkPolicy che lascia raggiungere la porta 8080 solo dall'ingress (e dalle sonde del nodo).
-- `max_connections` di MySQL oltre 40 per ogni copia.
+- `max_connections` di MySQL oltre 40 per ogni copia: ogni copia tiene fino a 10 connessioni aperte e ne
+  apre al massimo 40.
 - Le sonde sono descritte in [Controlli di salute](#controlli-di-salute).
 
 ## Standard delle API
 
-Django possiede i dati (modello, migrazioni, utenti e password); tutto l'HTTP è di FastAPI. Non ci sono
-viste, URLconf né middleware di Django.
+I dati sono di SQLAlchemy (`tirocinio_smart/models/`, migrazioni con Alembic), l'HTTP di FastAPI.
 
 - `api/routes/`, `api/schemas/`, `tirocinio_smart/models/`, `tirocinio_smart/services/` e `tirocinio_smart/validators/` hanno
   gli stessi cinque file: `trainee.py`, `admin.py`, `host_tutor.py`, `promoter_tutor.py` e
@@ -489,34 +477,37 @@ viste, URLconf né middleware di Django.
   file; ciò che è usato da più ruoli, o è pubblico, sta in `common.py`, senza duplicati. Un endpoint con
   regole diverse per ruolo resta intero in `common.py`. Nessun file di ruolo importa quello di un altro
   ruolo, e `common.py` non importa i file di ruolo.
+- I modelli sono tutti in `tirocinio_smart/models/common.py`.
 - In `tirocinio_smart/services/`, `common` è una cartella divisa per argomento: `lookups.py` (ricerche,
   visibilità, pagine), `accounts.py` (accessi e password), `temporary_passwords.py`, `catalog.py` (offerte),
   `internships.py`, `register.py` (registro, notifiche, feedback), `notifications.py` (invio delle notifiche),
-  `app_settings.py` (regole e funzioni), `audit.py` (log delle azioni) e `health.py` (database raggiungibile). Si importa il modulo che serve: `__init__.py` non riespone nulla.
-- I modelli restano nell'app `tirocinio_smart`: `tirocinio_smart/models/__init__.py` li importa tutti, perché Django
-  li cerca lì.
-- Gli endpoint sono funzioni `def` (non `async`, salvo i due di salute, che non usano l'ORM): `DatabaseRoute` chiude la connessione nello stesso
-  thread. Nei file di ruolo e in `common.py` si usa `router`, che nasce da `protected_router()`; in
-  `common.py` le rotte pubbliche stanno su `public`. Chi può chiamarle lo dice l'annotazione, non il router:
-  vedi [Dichiarare una rotta](#dichiarare-una-rotta). Un router nuovo usa `DatabaseRoute` (o `SecuredRoute`
-  per funzioni `async`) e si aggiunge a `ROUTERS` in `api/routes/__init__.py`.
-- Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio_smart/services/`, con le loro
-  transazioni. Prima il ruolo (`AuthMiddleware`), poi il filtro di proprietà nella query: ciò che non
-  si può vedere risponde 404. Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le
-  righe, perché nel frattempo può essere stato revocato.
+  `app_settings.py` (regole e funzioni), `audit.py` (log delle azioni) e `health.py` (database raggiungibile).
+  Si importa il modulo che serve: `__init__.py` non riespone nulla.
+- Gli endpoint sono funzioni `def` (non `async`, salvo i due di salute), perché il database blocca. Nei file
+  di ruolo e in `common.py` si usa `router = APIRouter(prefix="/api")`; in `common.py` le rotte pubbliche
+  stanno su `public`. Un router nuovo si aggiunge a `ROUTERS` in `api/routes/__init__.py`.
+- La sessione del database si riceve con `session: DbSession` (`api/database.py`): una dipendenza con
+  `yield`, una sessione per richiesta, condivisa con il controllo di accesso e chiusa quando l'endpoint
+  finisce. Si passa ai servizi come primo argomento.
+- Le transazioni stanno nei servizi: `@transactional` o `with atomic(session)` (`tirocinio_smart/db.py`)
+  sono gli unici punti che fanno commit delle scritture. Ciò che va fatto solo a commit avvenuto usa
+  `on_commit`. Il livello di isolamento è `READ COMMITTED`.
+- Nessuna query complessa o regola nel router: le operazioni stanno in `tirocinio_smart/services/`. Prima il
+  ruolo (`api/security.py`), poi il filtro di proprietà nella query: ciò che non si può vedere risponde 404.
+  Chi scrive per conto proprio ricontrolla l'accesso dopo aver bloccato le righe, perché nel frattempo può
+  essere stato revocato.
 - Le righe si bloccano sempre in quest'ordine: amministratori, soggetto ospitante, offerta, altri utenti,
   profilo del tirocinante, tirocinio. Una notifica blocca la riga del destinatario e di chi nomina: chi
-  tiene bloccato un soggetto ospitante può doverle attendere.
+  tiene bloccato un soggetto ospitante può doverle attendere. Codici e token si bloccano dopo la riga del
+  loro utente.
 - Le regole violate sono `RuleViolation`; stato e testo di ogni codice stanno in `api/errors.py`.
 - Richieste e risposte in `api/schemas/`: `Input` (proprietà in più rifiutate) e `Output`, camelCase sul
   filo; testi obbligatori con `_text` e facoltativi con `_optional_text`. Le risposte si compongono in
   `api/presenters.py`.
-- `api/auth.py::AuthMiddleware` è l'interceptor, l'unico punto che controlla token e ruolo (letto dal
-  database a ogni richiesta): applica ciò che la rotta dichiara.
 - Errori sempre `application/problem+json` (`api/errors.py`), salvo il formato OAuth2 di `token` e
   `revoke_token`. Le eccezioni di dominio si traducono in `api/main.py`.
-- Per OAuth2 si usano validatore e backend di django-oauth-toolkit, non le sue viste
-  (`tirocinio_smart/oauth.py`).
+- Il server OAuth2 (`tirocinio_smart/oauth.py`) compone solo gli endpoint che servono di oauthlib:
+  `authorization_code` con PKCE S256, `refresh_token` e revoca.
 
 L'accesso è limitato a 5 tentativi ogni 15 minuti per indirizzo (per IPv6 la rete /64) e account, e a 50
 per indirizzo; dopo 11 tentativi falliti su un account da qualsiasi indirizzo, dal dodicesimo ogni
@@ -524,39 +515,49 @@ verifica viene rallentata, fino a 5 secondi, senza bloccarlo. I contatori stanno
 
 ### Dichiarare una rotta
 
-Ogni endpoint ha **una sola** annotazione di `api/security.py`, scritta **sotto** il decoratore della rotta:
+Ogni endpoint ha **una sola** dipendenza di accesso di `api/security.py`, **per prima** in `dependencies`:
 
 ```python
-@router.post("/proposals", status_code=201, dependencies=[JSON])
-@roles_allowed(models.Role.PROMOTER_TUTOR)
-def propose(...): ...
+@router.post(
+    "/proposals", status_code=201, dependencies=[roles_allowed(models.Role.PROMOTER_TUTOR), JSON]
+)
+def propose(session: DbSession, actor: CurrentUser, body: ...): ...
 ```
 
-| Annotazione | Chi passa | Gli altri |
+| Dipendenza | Chi passa | Gli altri |
 | --- | --- | --- |
-| `@roles_allowed(ruolo, ...)` | utenti collegati con uno di quei ruoli | 401 senza token valido, 403 per ruolo |
-| `@authenticated` | qualsiasi utente collegato | 401 |
-| `@permit_all` | chiunque, anche con un token scaduto o non valido | |
-| `@permit_all(read_token=False)` | chiunque; il token non viene cercato (sonde) | |
+| `roles_allowed(ruolo, ...)` | utenti collegati con uno di quei ruoli | 401 senza token valido, 403 per ruolo |
+| `authenticated()` | qualsiasi utente collegato | 401 |
+| `permit_all()` | chiunque, anche con un token scaduto o non valido | |
+| `permit_all(read_token=False)` | chiunque; il token non viene cercato (sonde) | |
 
-Se l'annotazione manca, o sta sopra il decoratore della rotta, **l'applicazione non parte**; il middleware
-comunque nega la rotta. Due annotazioni sulla stessa funzione sono un errore. `@permit_all` non toglie le altre
-protezioni: il controllo di `Origin` e i limiti ai tentativi restano.
+L'utente si riceve con `actor: CurrentUser` (`OptionalUser` sulle rotte pubbliche). Se la dipendenza manca,
+è doppia o non è la prima a girare (contano anche quelle di `FastAPI(dependencies=...)` e di
+`include_router`), **l'applicazione non parte**. `permit_all` non toglie le altre protezioni: il controllo di
+`Origin` e i limiti ai tentativi restano.
 
-Come seconda difesa, una rotta si esegue solo se è quella che il middleware ha controllato: altrimenti 403.
-**Non usare `app.frontend()` né `router.frontend()`** di FastAPI, e non montare altre applicazioni: non
-possono dichiarare chi le chiama, e all'avvio l'applicazione si ferma.
+Le rotte si aggiungono **solo tramite `ROUTERS`** (`api/routes/__init__.py`), mai all'applicazione già
+costruita. Il controllo gira quando l'applicazione viene costruita e di nuovo all'avvio del server; una
+rotta aggiunta mentre il server risponde non verrebbe controllata.
+
+Un percorso che non esiste risponde 404 e un metodo sbagliato 405, anche senza token. **Non usare
+`app.frontend()` né `router.frontend()`** di FastAPI, non montare altre applicazioni e non aggiungere rotte
+WebSocket: non possono dichiarare chi le chiama, e all'avvio l'applicazione si ferma.
 
 ## Test
 
 ```sh
-.venv/bin/python manage.py test tests --settings=config.test_settings
+.venv/bin/python -m unittest discover -s tests -t .
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
-I test usano solo SQLite in memoria, qualunque valore abbiano le variabili `DB_*`, anche quelle di `.env.example`.
-`--settings=config.test_settings` è obbligatorio: senza, le impostazioni puntano a MySQL. Con gli stessi
-`--settings=config.test_settings` si generano le migrazioni (`makemigrations`) senza toccare MySQL.
+I test usano solo un file SQLite temporaneo, qualunque valore abbiano le variabili `DB_*`, anche quelle di
+`.env.example`: lo impone `config/test_settings.py`, importato da `tests/__init__.py`. Ogni test parte da
+tabelle vuote (`tests/support.py`). SQLite ignora `FOR UPDATE` e non controlla le lunghezze delle colonne:
+lock e vincoli di MySQL non sono provati da un server vero.
+
+Una nuova migrazione si scrive in `tirocinio_smart/migrations/versions/` (modello in `script.py.mako`). Non
+usare `--autogenerate` né `upgrade` contro un database vero per prepararla.
 
 ## Changelog
 
@@ -572,16 +573,16 @@ ogni push su `master`, comprese le pull request unite, `.github/workflows/change
 
 ## Prima della produzione
 
-- Impostare `DJANGO_FRONTEND_URL` (emittente OAuth2) e `DJANGO_ALLOWED_HOSTS`. Con
-  `DJANGO_DEBUG` spento il server non si avvia se l'URL non è `https`, se gli host contengono jolly (`*` o
-  un punto iniziale) o se `DJANGO_CSRF_TRUSTED_ORIGINS` contiene origini non `https` o jolly.
+- Impostare `APP_FRONTEND_URL` (emittente OAuth2) e `APP_ALLOWED_HOSTS`. Con
+  `APP_DEBUG` spento il server non si avvia se l'URL non è `https`, se gli host contengono jolly (`*` o
+  un punto iniziale) o se `APP_CSRF_TRUSTED_ORIGINS` contiene origini non `https` o jolly.
 - Il limite ai tentativi dipende dall'indirizzo del client. Il proxy deve **sovrascrivere**
   `X-Forwarded-For`, non accodarlo, e se è su un'altra macchina va indicato con
   `uvicorn --forwarded-allow-ips`. **Senza proxy** avviare con `--no-proxy-headers`, o un client locale può
   dichiarare l'indirizzo che vuole.
 - Il proxy deve **conservare `Host`** e **sovrascrivere `X-Forwarded-Proto`** con lo schema usato dal
   client, senza inoltrare quello ricevuto; altrimenti l'origine del front end va in
-  `DJANGO_CSRF_TRUSTED_ORIGINS`.
+  `APP_CSRF_TRUSTED_ORIGINS`.
 - `FORWARDED_ALLOW_IPS` (o `--forwarded-allow-ips`) elenca solo gli indirizzi del proxy: **mai `*`**.
 - TLS, HSTS, redirect a HTTPS e la CSP delle pagine sono a carico del proxy o di chi serve Angular.
 - La cifratura verso il database remoto richiede `DB_SSL_CA`; non è stata provata con un server reale.

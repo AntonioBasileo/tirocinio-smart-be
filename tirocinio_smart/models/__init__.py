@@ -4,13 +4,14 @@ For MySQL 8.0.16 or later (the tests use SQLite):
 - there are no partial unique indexes: "at most one" rules use nullable unique columns;
 - the default collation ignores case and accents, in comparisons and unique columns too.
 
-Django finds the models of the app here: they are split by role.
+The models are split by role, and all imported here. A change to them needs a new Alembic
+revision in tirocinio_smart/migrations.
 """
 
 from tirocinio_smart.models.common import (
-    AccessEpoch,
+    AccessToken,
     AppSettings,
-    CodeLogin,
+    AuthorizationCode,
     Feedback,
     HostOrganization,
     Internship,
@@ -18,37 +19,35 @@ from tirocinio_smart.models.common import (
     LoginSession,
     LoginThrottle,
     Notification,
+    OAuthClient,
     Offer,
     Proposal,
-    RefreshFamily,
+    RefreshToken,
     RegisterEntry,
     Role,
     TraineeProfile,
     User,
-    UserManager,
-    UserQuerySet,
     UUIDModel,
 )
 
 __all__ = [
+    "AccessToken",
     "AppSettings",
-    "AccessEpoch",
-    "CodeLogin",
-    "HostOrganization",
+    "AuthorizationCode",
     "Feedback",
+    "HostOrganization",
     "Internship",
     "InternshipHoursSettings",
     "LoginSession",
     "LoginThrottle",
     "Notification",
+    "OAuthClient",
     "Offer",
     "Proposal",
-    "RefreshFamily",
+    "RefreshToken",
     "RegisterEntry",
     "Role",
     "TraineeProfile",
     "UUIDModel",
     "User",
-    "UserManager",
-    "UserQuerySet",
 ]
